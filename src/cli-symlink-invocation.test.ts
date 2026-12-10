@@ -24,15 +24,30 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, symlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const realCliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
 
+/** Windows needs admin or Developer Mode to create a symlink; probe, don't assume. */
+const SYMLINK_SKIP: string | false = (() => {
+  if (process.platform !== 'win32') return false;
+  const dir = mkdtempSync(join(tmpdir(), 'yolo-bridge-symlink-probe-'));
+  try {
+    writeFileSync(join(dir, 't'), 'x');
+    symlinkSync(join(dir, 't'), join(dir, 'l'));
+    return false;
+  } catch (err) {
+    return `cannot create symlinks on this Windows host (${(err as NodeJS.ErrnoException).code ?? 'error'}): needs admin or Developer Mode; npm installs use .cmd shims there anyway`;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 describe('cli.js invoked through a symlink (the real npm-link / global-install shape)', () => {
-  it('prints the usage banner via --help, not silently exiting 0 with no output', () => {
+  it('prints the usage banner via --help, not silently exiting 0 with no output', { skip: SYMLINK_SKIP }, () => {
     const dir = mkdtempSync(join(tmpdir(), 'yolo-bridge-symlink-test-'));
     const linkPath = join(dir, 'yolo-bridge');
     try {

@@ -135,13 +135,16 @@ export function findHelperCandidates(
   // Inverting these loops picks the root prebuild over a bundled
   // `lib/build/Release` that node-pty would actually load, so the check would
   // inspect a different helper than the one being executed. (codex P2.)
+  // Paths follow the TARGET platform's rules, not the host's: the check only
+  // runs for darwin, and this keeps it (and its tests) host-independent.
+  const p = platform === 'win32' ? path.win32 : path.posix;
   const dirs = ['build/Release', 'build/Debug', `prebuilds/${platform}-${arch}`];
   const found: string[] = [];
   for (const d of dirs) {
-    for (const base of [root, path.join(root, 'lib')]) {
-      const dir = path.join(base, ...d.split('/'));
-      const native = path.join(dir, 'pty.node');
-      if (io.existsSync(native) && io.loadsNative(native)) found.push(path.join(dir, 'spawn-helper'));
+    for (const base of [root, p.join(root, 'lib')]) {
+      const dir = p.join(base, ...d.split('/'));
+      const native = p.join(dir, 'pty.node');
+      if (io.existsSync(native) && io.loadsNative(native)) found.push(p.join(dir, 'spawn-helper'));
     }
   }
   return found;

@@ -113,7 +113,7 @@ function checkInterpreter(
 
   // `env` hands the search back to PATH, so the command it delegates to is a
   // second thing that must exist.
-  if (path.basename(interpreter) === 'env' && rest.length > 0) {
+  if (path.posix.basename(interpreter) === 'env' && rest.length > 0) {
     const { command, env: envForCommand } = envInvocation(rest, env);
     if (!command) return { ok: true };
     // ⚠️ `envForCommand`, not `env`: the lookup must use the environment env
@@ -281,9 +281,14 @@ export function resolveAgentBinary(
     `Point yolo-bridge at it explicitly with \`--agent /full/path/to/${bin}\` `
     + `(or set YOLOBRIDGE_AGENT_BIN).`;
 
+  // Everything below is the POSIX exec model, so it uses POSIX path rules
+  // explicitly (identical to `path` on every host that reaches it for real;
+  // it also keeps the tests that pin `platform` deterministic on Windows).
+  const posix = path.posix;
+
   // An explicit path is taken at its word — no PATH search, same as execve.
-  if (bin.includes(path.sep) || bin.includes('/')) {
-    const abs = path.resolve(bin);
+  if (bin.includes('/')) {
+    const abs = posix.resolve(bin);
     const state = isExecutableFile(abs, io);
     if (state === 'yes') return withInterpreter(abs, env, io, depth);
     if (state === 'not-executable') {
@@ -305,10 +310,10 @@ export function resolveAgentBinary(
     };
   }
 
-  const dirs = rawPath.split(path.delimiter).filter(Boolean);
+  const dirs = rawPath.split(posix.delimiter).filter(Boolean);
   let sawNonExecutable: string | undefined;
   for (const dir of dirs) {
-    const candidate = path.join(dir, bin);
+    const candidate = posix.join(dir, bin);
     const state = isExecutableFile(candidate, io);
     if (state === 'yes') return withInterpreter(candidate, env, io, depth);
     if (state === 'not-executable' && !sawNonExecutable) sawNonExecutable = candidate;

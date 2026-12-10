@@ -8,22 +8,28 @@
  *   ~/.config/yolobridge/auth.json        — device-flow token pair
  *   ~/.config/yolobridge/attachment.json  — current workspace attachment
  *
- * Both files are written with mode 0600 (best-effort — not enforced on
- * every platform) since `auth.json` holds a live Bearer-equivalent
- * credential. Follows the same injectable-I/O pattern as
+ * Both files hold live credentials (`auth.json` the account refresh token),
+ * so they are owner-only: on POSIX the directory is created 0700 and the
+ * files 0600; on Windows, where those modes are a no-op, the directory and
+ * each file get an owner-only, non-inheriting ACL that is read back and
+ * verified (`owner-only-acl.ts`). If that cannot be applied the write fails
+ * CLOSED — the file is removed and an error thrown. Follows the same injectable-I/O pattern as
  * `packages/yolo-cli/src/auth-context.ts` (`ReadFileImpl`) so callers can
  * unit test against an in-memory stub instead of the real filesystem.
  */
 
+import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+
+import { applyOwnerOnlyAcl, defaultAclDeps, OwnerOnlyAclError, type OwnerOnlyAclDeps } from './owner-only-acl.js';
 
 export interface StoredAuth {
   accessToken: string;
   /**
    * The durable half of the login: auth-service's 30-day, rotate-on-use
-   * refresh token. Persisted (0600) and rewritten on every rotation so the
+   * refresh token. Persisted owner-only (0600 / Windows ACL) and rewritten on every rotation so the
    * ~24h access token renews itself (account-auth.ts) — see
    * docs/YOLOBRIDGE_SCOPED_CREDENTIAL_PLAN.md D8.
    *
@@ -65,26 +71,123 @@ export interface ConfigStoreIO {
   removeFile(filePath: string): void;
 }
 
-export const defaultIO: ConfigStoreIO = {
-  readFile(filePath: string): string | undefined {
-    try {
-      return fs.readFileSync(filePath, 'utf-8');
-    } catch {
-      return undefined;
+/**
+ * The real-filesystem IO. `aclDeps` is injectable so the Windows ACL path can
+ * be unit tested on any platform.
+ */
+export function createFsIO(aclDeps: OwnerOnlyAclDeps = defaultAclDeps): ConfigStoreIO {
+  // NO verification cache: the directory or a record can be replaced while the
+  // daemon lives (a config reset/restore), so every read and every write
+  // re-checks the CURRENT objects.
+
+  const actionable = (target: string, err: unknown): Error => {
+    if (!(err instanceof OwnerOnlyAclError)) return err as Error;
+    return new OwnerOnlyAclError(
+      `${err.message}\nyolobridge will not use credentials it cannot keep private to your account. ` +
+        `Fix the permissions of ${path.dirname(target)} so only your user can access it ` +
+        `(or delete that folder and attach again), then retry.`,
+    );
+  };
+
+  const hardenDir = (dir: string): void => {
+    if (aclDeps.platform === 'win32') {
+      applyOwnerOnlyAcl(dir, 'dir', aclDeps);
+    } else if ((fs.statSync(dir).mode & 0o077) !== 0) {
+      fs.chmodSync(dir, 0o700);
     }
-  },
-  writeFile(filePath: string, contents: string): void {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, contents, { mode: 0o600 });
-  },
-  removeFile(filePath: string): void {
-    try {
-      fs.unlinkSync(filePath);
-    } catch {
-      /* already gone — fine */
+  };
+
+  const hardenFile = (filePath: string): void => {
+    if (aclDeps.platform === 'win32') {
+      applyOwnerOnlyAcl(filePath, 'file', aclDeps);
+    } else if ((fs.statSync(filePath).mode & 0o077) !== 0) {
+      fs.chmodSync(filePath, 0o600);
     }
-  },
-};
+  };
+
+  return {
+    readFile(filePath: string): string | undefined {
+      if (!fs.existsSync(filePath)) return undefined;
+      // Never read a secret before the CURRENT dir and file are verified
+      // owner-only (repairing a legacy ACL first). Fails closed.
+      try {
+        hardenDir(path.dirname(filePath));
+        hardenFile(filePath);
+      } catch (err) {
+        throw actionable(filePath, err);
+      }
+      try {
+        return fs.readFileSync(filePath, 'utf-8');
+      } catch {
+        return undefined;
+      }
+    },
+    writeFile(filePath: string, contents: string): void {
+      const dir = path.dirname(filePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      // Re-verify the CURRENT directory on every write (it may have been
+      // recreated under a broader ACL since the last one).
+      try {
+        hardenDir(dir);
+      } catch (err) {
+        throw actionable(filePath, err);
+      }
+      // Secured replacement, with ALL fallible ACL work before the commit:
+      //  1. create a FRESH, EMPTY temp file in the directory ('wx': it is ours);
+      //  2. restrict + verify ITS ACL while it holds no secret;
+      //  3. write the secret through the handle opened in step 1;
+      //  4. rename it over the target (same directory: the verified ACL moves
+      //     with it). Nothing that can fail on ACLs runs after the rename, so
+      //     a failure never leaves the record missing, and cleanup only ever
+      //     removes the temp file this call created.
+      const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+      let fd: number | undefined;
+      // Set ONLY after the exclusive create succeeds: if 'wx' fails (EEXIST,
+      // EACCES, …) this call never owned that pathname and must not unlink it.
+      let ownsTemp = false;
+      let committed = false;
+      try {
+        fd = fs.openSync(tmp, 'wx', 0o600);
+        ownsTemp = true;
+        hardenFile(tmp);
+        // writeFileSync on a descriptor loops until every byte is written; a
+        // bare writeSync may return a short count, and a partial record must
+        // never be fsynced and renamed over the last good one.
+        fs.writeFileSync(fd, contents, 'utf8');
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = undefined;
+        fs.renameSync(tmp, filePath);
+        committed = true;
+      } catch (err) {
+        if (fd !== undefined) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            /* best effort */
+          }
+        }
+        if (ownsTemp && !committed) {
+          try {
+            fs.unlinkSync(tmp);
+          } catch {
+            /* best effort: only ever our own temp file */
+          }
+        }
+        throw actionable(filePath, err);
+      }
+    },
+    removeFile(filePath: string): void {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        /* already gone — fine */
+      }
+    },
+  };
+}
+
+export const defaultIO: ConfigStoreIO = createFsIO();
 
 export function configDir(env: Record<string, string | undefined> = process.env): string {
   const home = env.HOME || os.homedir();

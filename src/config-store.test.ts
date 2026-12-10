@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as path from 'node:path';
 
 import {
   loadAuth,
@@ -13,8 +14,9 @@ import {
   type ConfigStoreIO,
 } from './config-store.js';
 
-const AUTH_FILE = '/home/yolo/.config/yolobridge/auth.json';
-const ATTACHMENT_FILE = '/home/yolo/.config/yolobridge/attachment.json';
+// The store builds paths with path.join, so on Windows these use `\\`.
+const AUTH_FILE = path.join('/home/yolo', '.config', 'yolobridge', 'auth.json');
+const ATTACHMENT_FILE = path.join('/home/yolo', '.config', 'yolobridge', 'attachment.json');
 
 const ENV = { HOME: '/home/yolo' };
 
@@ -34,7 +36,7 @@ function fakeIO(): ConfigStoreIO & { files: Map<string, string> } {
 
 describe('configDir', () => {
   it('lives under ~/.config/yolobridge', () => {
-    assert.equal(configDir(ENV), '/home/yolo/.config/yolobridge');
+    assert.equal(configDir(ENV), path.join('/home/yolo', '.config', 'yolobridge'));
   });
 });
 
@@ -44,7 +46,7 @@ describe('auth store', () => {
     const auth = { accessToken: 'a', refreshToken: 'r', tokenType: 'Bearer', expiresAtMs: 123 };
     saveAuth(auth, ENV, io);
     assert.deepEqual(loadAuth(ENV, io), auth);
-    assert.equal(io.files.has('/home/yolo/.config/yolobridge/auth.json'), true);
+    assert.equal(io.files.has(AUTH_FILE), true);
   });
 
   it('returns undefined when nothing is stored', () => {
@@ -53,13 +55,13 @@ describe('auth store', () => {
 
   it('returns undefined for corrupt JSON rather than throwing', () => {
     const io = fakeIO();
-    io.files.set('/home/yolo/.config/yolobridge/auth.json', '{not json');
+    io.files.set(AUTH_FILE, '{not json');
     assert.equal(loadAuth(ENV, io), undefined);
   });
 
   it('returns undefined for a partially-shaped record (missing field)', () => {
     const io = fakeIO();
-    io.files.set('/home/yolo/.config/yolobridge/auth.json', JSON.stringify({ accessToken: 'a' }));
+    io.files.set(AUTH_FILE, JSON.stringify({ accessToken: 'a' }));
     assert.equal(loadAuth(ENV, io), undefined);
   });
 

@@ -62,6 +62,24 @@ function snapshot(root: string): Record<string, string> {
   return out;
 }
 
+/**
+ * Installs a fake agent written in node at `path`. POSIX: an executable
+ * `#!/usr/bin/env node` script, as before. Windows has no exec bit and
+ * ignores shebangs, so there it becomes `path.js` plus a `path.cmd` shim that
+ * runs it under this node — the same shape npm installs for a real
+ * `claude`, and what `--agent <path>` resolves to (resolve-agent-binary.ts).
+ */
+function installNodeAgent(path: string, script: string): void {
+  if (process.platform === 'win32') {
+    const name = path.split(/[\\/]/).pop()!;
+    writeFileSync(`${path}.js`, script);
+    writeFileSync(`${path}.cmd`, `@"${process.execPath}" "%~dp0${name}.js" %*\r\n@exit /b %ERRORLEVEL%\r\n`);
+    return;
+  }
+  writeFileSync(path, script, { mode: 0o755 });
+  chmodSync(path, 0o755);
+}
+
 interface Recorded {
   argv: string[];
   secretFromEnv: string;
@@ -131,8 +149,7 @@ async function main() {
 
 main().then(() => process.exit(0), () => process.exit(1));
 `;
-  writeFileSync(path, script, { mode: 0o755 });
-  chmodSync(path, 0o755);
+  installNodeAgent(path, script);
 }
 
 /**
@@ -197,8 +214,7 @@ async function main() {
 
 main().then(() => process.exit(0), () => process.exit(1));
 `;
-  writeFileSync(path, script, { mode: 0o755 });
-  chmodSync(path, 0o755);
+  installNodeAgent(path, script);
 }
 
 /**
@@ -235,8 +251,7 @@ fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
 process.stdout.write('ancient-claude launched\\n');
 process.exit(0);
 `;
-  writeFileSync(path, script, { mode: 0o755 });
-  chmodSync(path, 0o755);
+  installNodeAgent(path, script);
 }
 
 interface Harness {
@@ -380,6 +395,10 @@ function runAttach(
           YOLOBRIDGE_API_URL: h.baseUrl,
           YOLOBRIDGE_MCP_URL: h.baseUrl,
           CI: '1',
+          // Makes the exit safety net (cli.ts `armExitSafetyNet`) announce
+          // itself if it ever fires, so `assertExitedOnItsOwn` can tell a
+          // clean exit from a rescued hang.
+          YOLOBRIDGE_DEBUG_HANDLES: '1',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
@@ -391,6 +410,25 @@ function runAttach(
     child.on('error', reject);
     child.on('exit', (code) => { clearTimeout(killer); resolve({ code, stdout }); });
   });
+}
+
+/**
+ * The CLI must END ON ITS OWN after a clean stop, on every OS: no kill from
+ * the harness, and no rescue by cli.ts's last-resort exit safety net either.
+ * A forced exit would still produce code 0, so the code alone cannot tell a
+ * real fix from a papered-over hang — the safety net's debug line can. This
+ * is the assertion that caught node-pty's ConPTY worker keeping the process
+ * alive forever on Windows (0.37.3).
+ */
+function assertExitedOnItsOwn(result: { code: number | null; stdout: string }): void {
+  assert.notEqual(result.code, null, `cli never exited on its own and had to be killed; output was:\n${result.stdout}`);
+  assert.match(result.stdout, /yolo-bridge: stopped \(stopped\)/, `cli should reach a clean stop; output was:\n${result.stdout}`);
+  assert.doesNotMatch(
+    result.stdout,
+    /forcing exit/,
+    `cli only exited because the safety net forced it — something still holds the event loop open; output was:\n${result.stdout}`,
+  );
+  assert.equal(result.code, 0, `cli should exit cleanly; output was:\n${result.stdout}`);
 }
 
 describe('a full `yolo-bridge attach`', () => {
@@ -407,7 +445,7 @@ describe('a full `yolo-bridge attach`', () => {
     ]);
     after_ = snapshot(h.projectDir);
     cliStdout = result.stdout;
-    assert.equal(result.code, 0, `cli should exit cleanly; output was:\n${result.stdout}`);
+    assertExitedOnItsOwn(result);
     assert.ok(existsSync(h.recordPath), `the fake agent must have run and recorded; cli output was:\n${result.stdout}`);
     recorded = JSON.parse(readFileSync(h.recordPath, 'utf-8')) as Recorded;
   });
@@ -489,7 +527,7 @@ describe('a full `yolo-bridge attach` with codex', () => {
     upstreamBefore = h.upstreamCalls.length;
     const result = await runAttach(h.projectDir, { bin: 'fake-codex', id: 'codex' });
     after_ = snapshot(h.projectDir);
-    assert.equal(result.code, 0, `cli should exit cleanly; output was:\n${result.stdout}`);
+    assertExitedOnItsOwn(result);
     const recordPath = join(h.root, 'codex-record.json');
     assert.ok(existsSync(recordPath), `the fake codex must have run; cli output was:\n${result.stdout}`);
     recorded = JSON.parse(readFileSync(recordPath, 'utf-8')) as Recorded;
@@ -536,7 +574,7 @@ describe('a full `yolo-bridge attach` against a binary too old to advertise the 
     const result = await runAttach(h.projectDir, { bin: 'fake-ancient-claude', id: 'claude' });
     after_ = snapshot(h.projectDir);
     stdout = result.stdout;
-    assert.equal(result.code, 0, `cli should exit cleanly; output was:\n${result.stdout}`);
+    assertExitedOnItsOwn(result);
 
     const recordPath = join(h.root, 'ancient-record.json');
     // The old binary exits 2 on ANY flag it does not recognise, so the mere

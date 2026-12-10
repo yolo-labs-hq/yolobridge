@@ -11,7 +11,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { startMcpProxy, mergeLocalWithRemoteFailure, SECRET_HEADER, type McpProxyHandle } from './mcp-proxy.js';
+import { startMcpProxy, mergeLocalWithRemoteFailure, selectMintableScopes, SECRET_HEADER, type McpProxyHandle } from './mcp-proxy.js';
 
 const ORIGINAL_MCP_URL = process.env.YOLOBRIDGE_MCP_URL;
 const FAKE_UPSTREAM = 'http://fake-upstream.test';
@@ -563,7 +563,7 @@ describe('startMcpProxy', () => {
     assert.ok(logs.some((l) => l.includes('local MCP access unavailable')));
   });
 
-  it('returns undefined for a 403 (agent not mintable) too — retrying cannot help', async () => {
+  it('a 403 is NOT permanent any more (F0): the proxy still starts, so a later mint can recover', async () => {
     const fetchImpl = (async (url: any) => {
       const u = String(url);
       if (u.endsWith('/v1/mcp/scopes')) return scopesResponse();
@@ -572,10 +572,12 @@ describe('startMcpProxy', () => {
       }
       throw new Error(`unexpected fetch: ${u}`);
     }) as any;
+    const logs: string[] = [];
     handle = await startMcpProxy({
-      apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'x', fetchImpl, log: () => {},
+      apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'x', fetchImpl, log: (l) => logs.push(l),
     });
-    assert.equal(handle, undefined);
+    assert.ok(handle, 'a refused mint must not cost the agent its MCP wiring for the whole session');
+    assert.ok(logs.some((l) => l.includes('not available yet')));
   });
 
   it('a TRANSIENT scope-discovery failure (500) still starts the proxy, so the agent is wired for MCP', async () => {
@@ -666,7 +668,7 @@ describe('startMcpProxy', () => {
     });
     assert.ok(handle);
     for (let i = 0; i < 5; i++) {
-      const res = await fetch(handle!.url, {
+      const res: Response = await fetch(handle!.url, {
         method: 'POST',
         headers: authedHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'list_tiles', arguments: {} } }),
@@ -1452,5 +1454,236 @@ describe('locally-served tools — response rewriting is negotiated, not assumed
     assert.match(byId.get(2).result.content[0].text, /asset-7/, 'the upload is reported');
     assert.ok(byId.get(1).error, 'the cloud id gets an explicit error rather than silence');
     assert.deepEqual(shared, ['/project/real.mp4']);
+  });
+});
+
+describe('F0: request only publicly mintable scopes, retry a refused (403) mint on a capped backoff', () => {
+  const MIXED_SCOPES = ['studio.list_tiles', 'a2a.send', 'studio.send_to_tile', 'a2a.discover', 'mogul.customer_messages'];
+
+  /** Scope discovery answers `scopesBody`; the mint answers `mint(n)` for the
+   *  n-th (1-based) mint call; `FAKE_UPSTREAM` echoes. */
+  function f0Fetch(opts: { scopesBody: object; mintCalls: any[]; mint?: (n: number) => Response; forwarded?: any[] }) {
+    return (async (url: any, init?: any) => {
+      const u = String(url);
+      if (u.endsWith('/v1/mcp/scopes')) {
+        return new Response(JSON.stringify(opts.scopesBody), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (u.endsWith('/v1/mcp/tokens')) {
+        opts.mintCalls.push({ body: JSON.parse(init.body), headers: init.headers });
+        return opts.mint ? opts.mint(opts.mintCalls.length) : mintResponse('tok-1', 300);
+      }
+      if (u === `${FAKE_UPSTREAM}/mcp`) {
+        const body = JSON.parse(init.body);
+        opts.forwarded?.push(body);
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id ?? null, result: { ok: true } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    }) as any;
+  }
+
+  function refused403(extra: object = {}): Response {
+    return new Response(JSON.stringify({
+      error: 'Explicit A2A mint requires the internal qualified owner path',
+      code: 'FORBIDDEN',
+      reason: 'auth-parent-denied',
+      ...extra,
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  function toolCall(id = 1) {
+    return fetch(handle!.url, {
+      method: 'POST',
+      headers: authedHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'list_tiles', arguments: {} } }),
+    });
+  }
+
+  it('issuance map present (common-api #5027): requests ONLY the scopes marked public', async () => {
+    const mintCalls: any[] = [];
+    handle = await startMcpProxy({
+      apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'claude', log: () => {},
+      fetchImpl: f0Fetch({
+        mintCalls,
+        scopesBody: {
+          scopes: MIXED_SCOPES,
+          issuance: {
+            'studio.list_tiles': 'public',
+            'a2a.send': 'interactive-a2a',
+            'studio.send_to_tile': 'public',
+            'a2a.discover': 'interactive-a2a',
+            'mogul.customer_messages': 'server-minted',
+          },
+        },
+      }),
+    });
+    assert.ok(handle, 'the proxy comes UP on a #5027 server');
+    assert.equal(mintCalls.length, 1);
+    assert.deepEqual(mintCalls[0].body.scopes, ['studio.list_tiles', 'studio.send_to_tile']);
+  });
+
+  it('issuance map ABSENT (pre-#5027, production today): every listed scope EXCEPT the a2a.* family', async () => {
+    const mintCalls: any[] = [];
+    handle = await startMcpProxy({
+      apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'claude', log: () => {},
+      // A pre-#5027 mint 403s the WHOLE request if it names any a2a.* scope —
+      // modelled here, so the test fails if one slips through.
+      fetchImpl: f0Fetch({
+        mintCalls,
+        scopesBody: { scopes: MIXED_SCOPES },
+        mint: () => (mintCalls.at(-1).body.scopes.some((s: string) => s.startsWith('a2a.')) ? refused403() : mintResponse('tok-1', 300)),
+      }),
+    });
+    assert.ok(handle, 'the proxy comes UP on a pre-#5027 server');
+    assert.equal(mintCalls.length, 1);
+    assert.deepEqual(mintCalls[0].body.scopes, ['studio.list_tiles', 'studio.send_to_tile', 'mogul.customer_messages'],
+      'no a2a.* scope (the F0 trigger); the rest is left for the mint to narrow, as before');
+  });
+
+  it('a MALFORMED issuance (not a plain object) is treated as absent — the same a2a-excluding fallback', () => {
+    for (const issuance of [null, 'public', ['public'], 42]) {
+      assert.deepEqual(selectMintableScopes({ scopes: MIXED_SCOPES, issuance }).scopes,
+        ['studio.list_tiles', 'studio.send_to_tile', 'mogul.customer_messages'], `issuance=${JSON.stringify(issuance)}`);
+    }
+  });
+
+  it('UNKNOWN issuance values (and scopes missing from the map) are excluded, fail-closed, and logged once per value', async () => {
+    const mintCalls: any[] = [];
+    const logs: string[] = [];
+    let t = Date.now();
+    process.env.YOLOBRIDGE_MCP_URL = FAKE_UPSTREAM;
+    handle = await startMcpProxy({
+      apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'claude', log: (l) => logs.push(l),
+      now: () => t,
+      fetchImpl: f0Fetch({
+        mintCalls,
+        scopesBody: {
+          scopes: ['studio.list_tiles', 'studio.future_a', 'studio.future_b', 'studio.unmapped'],
+          issuance: { 'studio.list_tiles': 'public', 'studio.future_a': 'owner-only', 'studio.future_b': 'owner-only' },
+        },
+      }),
+    });
+    assert.ok(handle);
+    assert.deepEqual(mintCalls[0].body.scopes, ['studio.list_tiles']);
+    // A second mint (the token aged past its refresh point) must not repeat the warnings.
+    t += 300_000;
+    assert.equal((await toolCall()).status, 200);
+    assert.equal(mintCalls.length, 2);
+    const unknownLogs = logs.filter((l) => l.includes('does not know'));
+    assert.equal(unknownLogs.length, 2, `one per distinct value: ${JSON.stringify(unknownLogs)}`);
+    assert.ok(unknownLogs.some((l) => l.includes('"owner-only"')));
+    assert.ok(unknownLogs.some((l) => l.includes('(missing)')));
+  });
+
+  for (const [label, scopesBody] of [
+    ['issuance map marks nothing public', { scopes: ['a2a.send', 'mogul.customer_messages'], issuance: { 'a2a.send': 'interactive-a2a', 'mogul.customer_messages': 'server-minted' } }],
+    ['no map and only a2a.* listed', { scopes: ['a2a.send', 'a2a.discover'] }],
+  ] as const) {
+    it(`an EMPTY public set (${label}) is a clear error with NO mint call`, async () => {
+      const mintCalls: any[] = [];
+      const logs: string[] = [];
+      handle = await startMcpProxy({
+        apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'claude', log: (l) => logs.push(l),
+        fetchImpl: f0Fetch({ mintCalls, scopesBody }),
+      });
+      assert.equal(mintCalls.length, 0, 'a mint certain to be refused is not attempted');
+      assert.ok(handle, 'still starts: the advertisement may change, retried on the refusal backoff');
+      assert.ok(logs.some((l) => l.includes('no publicly mintable MCP scopes')), JSON.stringify(logs));
+    });
+  }
+
+  it('a 403 mint is retried with backoff and RECOVERS once the mint answers 200; the log carries the reason, never a token', async () => {
+    process.env.YOLOBRIDGE_MCP_URL = FAKE_UPSTREAM;
+    const mintCalls: any[] = [];
+    const forwarded: any[] = [];
+    const logs: string[] = [];
+    let t = Date.now();
+    let refuse = true;
+    handle = await startMcpProxy({
+      apiUrl: 'https://api.example.com', getAccessToken: () => 'ACCOUNT-SECRET-at', workspaceId: 'w1', agentId: 'claude', log: (l) => logs.push(l),
+      now: () => t, mintFailureBackoffMs: 1_000,
+      fetchImpl: f0Fetch({
+        mintCalls, forwarded, scopesBody: { scopes: ALL_SCOPES },
+        mint: () => (refuse ? refused403({ refusedScopes: [{ scope: 'a2a.send', reason: 'interactive-a2a-only' }] }) : mintResponse('MINTED-SECRET-tok', 300)),
+      }),
+    });
+    assert.ok(handle, 'a 403 at startup is retryable — the proxy comes up');
+    assert.equal(mintCalls.length, 1);
+
+    const during = await toolCall();
+    assert.equal(during.status, 503);
+    const duringBody = (await during.json()) as { code?: string; retryAfterMs?: number };
+    assert.equal(duringBody.code, 'MCP_TOKEN_UNAVAILABLE');
+    assert.equal(duringBody.retryAfterMs, 1_000);
+    assert.equal(mintCalls.length, 1, 'answered from the backoff — no hot loop against the mint');
+
+    refuse = false; // the server-side fix lands
+    t += 1_000;
+    const after = await toolCall();
+    assert.equal(after.status, 200);
+    assert.equal(mintCalls.length, 2);
+    assert.equal(forwarded.at(-1).params.arguments._delegatedToken, 'MINTED-SECRET-tok');
+
+    const refusal = logs.filter((l) => l.includes('refused the mint'));
+    assert.equal(refusal.length, 1, 'one line for the backoff transition, not one per tool call');
+    assert.match(refusal[0], /HTTP 403/);
+    assert.match(refusal[0], /code FORBIDDEN; reason auth-parent-denied/);
+    assert.match(refusal[0], /internal qualified owner path/);
+    assert.match(refusal[0], /refused scopes: a2a\.send/);
+    assert.ok(logs.some((l) => l.includes('minted after 1 refused attempt')));
+    for (const l of logs) {
+      assert.ok(!l.includes('ACCOUNT-SECRET'), `account token leaked into a log line: ${l}`);
+      assert.ok(!l.includes('MINTED-SECRET'), `minted token leaked into a log line: ${l}`);
+      assert.ok(!/authorization|bearer/i.test(l), `auth header material in a log line: ${l}`);
+    }
+  });
+
+  it('the 403 backoff doubles per consecutive refusal and is CAPPED; it logs only on a transition', async () => {
+    process.env.YOLOBRIDGE_MCP_URL = FAKE_UPSTREAM;
+    const mintCalls: any[] = [];
+    const logs: string[] = [];
+    let t = Date.now();
+    handle = await startMcpProxy({
+      apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'claude', log: (l) => logs.push(l),
+      now: () => t, mintFailureBackoffMs: 1_000, mintRefusalBackoffMaxMs: 4_000,
+      fetchImpl: f0Fetch({ mintCalls, scopesBody: { scopes: ALL_SCOPES }, mint: () => refused403() }),
+    });
+    assert.ok(handle);
+    // Startup was refusal #1 (1s). Each step: wait out the current backoff, call, read the next one.
+    const delays: number[] = [];
+    let wait = 1_000;
+    for (let i = 0; i < 5; i++) {
+      t += wait;
+      const res = await toolCall(i);
+      assert.equal(res.status, 503);
+      wait = ((await res.json()) as { retryAfterMs: number }).retryAfterMs;
+      delays.push(wait);
+    }
+    assert.deepEqual(delays, [2_000, 4_000, 4_000, 4_000, 4_000], 'doubles, then holds at the cap');
+    assert.equal(mintCalls.length, 6, 'exactly one mint per backoff window');
+    const transitions = logs.filter((l) => l.includes('refused the mint'));
+    assert.deepEqual(transitions.map((l) => /retrying in (\d+)s/.exec(l)?.[1]), ['1', '2', '4'], JSON.stringify(transitions));
+    assert.match(transitions[2], /\(the maximum\)/);
+  });
+
+  it('a successful mint that reports refusedScopes logs the names once (not every re-mint)', async () => {
+    process.env.YOLOBRIDGE_MCP_URL = FAKE_UPSTREAM;
+    const mintCalls: any[] = [];
+    const logs: string[] = [];
+    let t = Date.now();
+    const withRefusals = () => new Response(JSON.stringify({
+      token: 'tok-partial', expiresAt: futureIso(300), refusedScopes: [{ scope: 'a2a.send', reason: 'interactive-a2a-only' }],
+    }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+    handle = await startMcpProxy({
+      apiUrl: 'https://api.example.com', getAccessToken: () => 'at', workspaceId: 'w1', agentId: 'claude', log: (l) => logs.push(l),
+      now: () => t,
+      fetchImpl: f0Fetch({ mintCalls, scopesBody: { scopes: ALL_SCOPES }, mint: withRefusals }),
+    });
+    t += 300_000;
+    assert.equal((await toolCall()).status, 200);
+    assert.equal(mintCalls.length, 2);
+    const lines = logs.filter((l) => l.includes('does not grant'));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /a2a\.send/);
+    assert.ok(!lines[0].includes('tok-partial'));
   });
 });

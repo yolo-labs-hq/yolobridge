@@ -38,6 +38,25 @@ function fakeIO(): ConfigStoreIO & { files: Map<string, string> } {
   };
 }
 
+/**
+ * Creating a symlink on Windows needs an elevated shell or Developer Mode
+ * (EPERM otherwise). Probed for real rather than assumed, so a Windows host
+ * that CAN create them still runs the containment tests.
+ */
+const SYMLINK_SKIP: string | false = (() => {
+  if (process.platform !== 'win32') return false;
+  const dir = mkdtempSync(path.join(tmpdir(), 'yb-allow-probe-'));
+  try {
+    writeFileSync(path.join(dir, 't'), 'x');
+    symlinkSync(path.join(dir, 't'), path.join(dir, 'l'));
+    return false;
+  } catch (err) {
+    return `cannot create symlinks on this Windows host (${(err as NodeJS.ErrnoException).code ?? 'error'}): needs admin or Developer Mode`;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 function scratch(): string {
   // realpath: on macOS /tmp is itself a symlink, which would make every
   // containment comparison below wrong for the wrong reason.
@@ -45,24 +64,28 @@ function scratch(): string {
 }
 
 describe('isWithinRoot', () => {
+  // Real inputs are realpaths, so they use the host separator (`\` on
+  // Windows); build them with path.join rather than hard-coding `/`.
+  const p = (...parts: string[]) => path.join(path.sep, ...parts);
+
   it('accepts the root itself and anything under it', () => {
-    assert.equal(isWithinRoot('/a/b', '/a/b'), true);
-    assert.equal(isWithinRoot('/a/b/c.mp4', '/a/b'), true);
+    assert.equal(isWithinRoot(p('a', 'b'), p('a', 'b')), true);
+    assert.equal(isWithinRoot(p('a', 'b', 'c.mp4'), p('a', 'b')), true);
   });
 
   it('rejects a SIBLING sharing a name prefix', () => {
     // Without a separator-aware compare, an approval of /a/proj also covers
     // /a/proj-secrets.
-    assert.equal(isWithinRoot('/a/proj-secrets/creds', '/a/proj'), false);
+    assert.equal(isWithinRoot(p('a', 'proj-secrets', 'creds'), p('a', 'proj')), false);
   });
 
   it('rejects a path outside the root', () => {
-    assert.equal(isWithinRoot('/other/x', '/a/b'), false);
+    assert.equal(isWithinRoot(p('other', 'x'), p('a', 'b')), false);
   });
 });
 
 describe('approvePath', () => {
-  it('stores the RESOLVED path, so the record cannot be re-pointed later', () => {
+  it('stores the RESOLVED path, so the record cannot be re-pointed later', { skip: SYMLINK_SKIP }, () => {
     const dir = scratch();
     try {
       const real = path.join(dir, 'real');
@@ -112,7 +135,7 @@ describe('checkPathApproved', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('REFUSES a symlink inside an approved root that resolves outside it', () => {
+  it('REFUSES a symlink inside an approved root that resolves outside it', { skip: SYMLINK_SKIP }, () => {
     // The whole point of the module.
     const dir = scratch();
     const secretDir = scratch();
@@ -185,7 +208,7 @@ describe('checkPathApproved', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('refuses a symlink escaping the IMPLICIT root too', () => {
+  it('refuses a symlink escaping the IMPLICIT root too', { skip: SYMLINK_SKIP }, () => {
     const dir = scratch();
     const secretDir = scratch();
     try {
@@ -200,7 +223,7 @@ describe('checkPathApproved', () => {
     }
   });
 
-  it('fails closed on a nonexistent path and on a broken symlink', () => {
+  it('fails closed on a nonexistent path and on a broken symlink', { skip: SYMLINK_SKIP }, () => {
     const dir = scratch();
     try {
       const broken = path.join(dir, 'broken');
@@ -295,7 +318,7 @@ describe('runAllow', () => {
 });
 
 describe('defaultResolver', () => {
-  it('follows symlinks and reports missing paths as undefined', () => {
+  it('follows symlinks and reports missing paths as undefined', { skip: SYMLINK_SKIP }, () => {
     const dir = scratch();
     try {
       const real = path.join(dir, 'real.txt');
@@ -420,7 +443,7 @@ describe('revokePath — one removal must not take unrelated grants with it', ()
 });
 
 describe('checkPathApproved — hands back the canonical path to open', () => {
-  it('returns the RESOLVED path so a consumer never re-opens the name it checked', async () => {
+  it('returns the RESOLVED path so a consumer never re-opens the name it checked', { skip: SYMLINK_SKIP }, async () => {
     // Checking one path and opening another is how symlink containment is
     // defeated: the link can be repointed in between.
     const dir = scratch();
@@ -436,7 +459,7 @@ describe('checkPathApproved — hands back the canonical path to open', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('carries no path when it refuses, so there is nothing to open by mistake', () => {
+  it('carries no path when it refuses, so there is nothing to open by mistake', { skip: SYMLINK_SKIP }, () => {
     const dir = scratch();
     const secretDir = scratch();
     try {

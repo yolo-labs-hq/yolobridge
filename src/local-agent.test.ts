@@ -432,6 +432,29 @@ describe('startLocalAgent / deliverPromptToLocalAgent / captureLocalAgentOutput 
     assert.equal(busy, false);
   });
 
+  it('Windows: releases an agent that exited ON ITS OWN (ConPTY worker would otherwise hold the process open)', () => {
+    // node-pty's ConPTY keeps a worker thread alive until `kill()`; the child
+    // exiting does not end it. `stopLocalAgent()` is a no-op on this path
+    // (onExit already cleared the singleton), so onExit itself must release.
+    const fake = fakePty();
+    startLocalAgent({
+      agentBin: 'fake', cols: 40, rows: 10, stdout: { write: () => true }, stdin: undefined,
+      spawnImpl: fake.spawnImpl, platform: 'win32',
+    });
+    fake.emitExit({ exitCode: 0 });
+    assert.equal(fake.killed, true);
+  });
+
+  it('POSIX: never signals an agent that already exited (its pid may be recycled)', () => {
+    const fake = fakePty();
+    startLocalAgent({
+      agentBin: 'fake', cols: 40, rows: 10, stdout: { write: () => true }, stdin: undefined,
+      spawnImpl: fake.spawnImpl, platform: 'linux',
+    });
+    fake.emitExit({ exitCode: 0 });
+    assert.equal(fake.killed, false);
+  });
+
   it('stopLocalAgent kills the PTY process and is a safe no-op when called twice', async () => {
     const fake = fakePty();
     startLocalAgent({ agentBin: 'fake', cols: 40, rows: 10, stdout: { write: () => true }, stdin: undefined, spawnImpl: fake.spawnImpl });
@@ -560,7 +583,12 @@ describe('deliverPromptToLocalAgent readiness gate (docs/YOLOBRIDGE_PLAN.md "[P1
 });
 
 describe('startLocalAgent (real node-pty spawn)', () => {
-  it('delivers a prompt into a real bash PTY and captures the shell-computed result back out', async () => {
+  it('delivers a prompt into a real bash PTY and captures the shell-computed result back out', {
+    // A real POSIX shell under a real PTY: Windows has no bash on PATH by
+    // default (and a ConPTY is a different driver). The node-pty spawn itself
+    // is exercised on Windows by attach-writes-nothing's end-to-end runs.
+    skip: process.platform === 'win32' && 'needs bash on PATH and a POSIX PTY; not present on a stock Windows host',
+  }, async () => {
     const sunk: string[] = [];
     startLocalAgent({
       agentBin: 'bash',

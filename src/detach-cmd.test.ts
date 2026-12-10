@@ -1,10 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as path from 'node:path';
 
 import { runDetach } from './detach-cmd.js';
 import { saveAuth, saveAttachment, loadAttachment, type ConfigStoreIO } from './config-store.js';
 
-const ATTACHMENT_FILE = '/home/yolo/.config/yolobridge/attachment.json';
+// The store builds paths with path.join, so on Windows this uses `\\`.
+const ATTACHMENT_FILE = path.join('/home/yolo', '.config', 'yolobridge', 'attachment.json');
 
 const ENV = { HOME: '/home/yolo' };
 

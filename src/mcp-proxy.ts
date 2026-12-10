@@ -31,6 +31,18 @@
  * correct automatically as that registry changes — no client-side list to
  * keep in sync.
  *
+ * EXCEPT the scopes the public mint can never grant (F0, 2026-12): the
+ * universe also lists `a2a.*` (minted only by the interactive owner path) and
+ * server-minted scopes, and a public mint naming an `a2a.*` scope was refused
+ * WHOLESALE with a 403 — which this proxy then treated as permanent, so the
+ * agent ran with no Studio tools at all. A common-api that publishes the
+ * additive `issuance` map on `GET /v1/mcp/scopes` (scope -> `public` |
+ * `interactive-a2a` | `server-minted`) gets ONLY its `public` scopes requested
+ * (`selectMintableScopes`); one that predates the map (production until #5027
+ * ships) gets every listed scope EXCEPT the `a2a.*` family — requesting all of
+ * them is exactly the F0 bug. A 403 from the mint is retried on a growing, capped
+ * backoff rather than given up on (`refusalBackoffMs`).
+ *
  * Several scopes in that universe (`send_to_tile`, `read_tile_output`,
  * `remove_tile`, etc.) are `restricted`-exposure (`common-api/src/types/mcp.ts`),
  * which `McpAuthService.mintDelegatedToken` clamps to a 60s TTL regardless
@@ -97,6 +109,12 @@ const REFRESH_BUFFER_MS = 15_000;
 // bounded; a timeout counts as transient, so the proxy still starts and
 // mints on a later tool call.
 const STARTUP_MINT_TIMEOUT_MS = 15_000;
+// Ceiling for the escalating backoff after a REFUSED mint (403, or no
+// publicly mintable scope at all — see `refusalBackoffMs`). Long enough that a
+// refusal which really is lasting costs common-api one scope fetch + mint per
+// 5 minutes; short enough that a server-side fix (a deploy, a re-granted
+// agent) reaches a running agent without a restart.
+const MAX_REFUSAL_BACKOFF_MS = 5 * 60_000;
 
 export type FetchImpl = typeof fetch;
 
@@ -141,6 +159,11 @@ export interface McpProxyOptions {
   mintTimeoutMs?: number;
   /** Overrides `MINT_FAILURE_BACKOFF_MS` — for tests only. */
   mintFailureBackoffMs?: number;
+  /** Overrides `MAX_REFUSAL_BACKOFF_MS` — for tests only. */
+  mintRefusalBackoffMaxMs?: number;
+  /** Clock for the token cache and its backoff — for tests only, so a backoff
+   *  can be stepped through without real sleeps. */
+  now?: () => number;
 }
 
 export interface McpProxyHandle {
@@ -184,12 +207,23 @@ interface MintResult {
 
 class TokenUnavailableError extends Error {
   /**
-   * True when retrying cannot help: common-api answered 400/403, i.e. this
-   * agent is unregistered, cannot be minted for, or the request is malformed.
+   * `permanent`: retrying cannot help — common-api answered 400/404/412 (see
+   * `isPermanentStatus`).
+   *
+   * `refused`: common-api answered but REFUSED (a 403, or it advertises no
+   * publicly mintable scope). Retried, on the escalating `refusalBackoffMs`
+   * rather than the flat transient one: the cause is server-side policy or
+   * deploy state, which changes in minutes-to-hours, not seconds.
+   *
    * Everything else — a network error, a timeout, a 401 while the daemon is
    * still renewing the account token, 429, 5xx — is transient.
    */
-  constructor(message: string, readonly permanent = false, readonly retryAfterMs?: number) {
+  constructor(
+    message: string,
+    readonly permanent = false,
+    readonly retryAfterMs?: number,
+    readonly refused?: { status?: number; detail: string },
+  ) {
     super(message);
   }
 }
@@ -197,11 +231,46 @@ class TokenUnavailableError extends Error {
 /**
  * common-api's mint route answers these for conditions retrying cannot
  * change (`routes/mcp.ts`'s `/tokens` handler and its error-code map): a bad
- * request or unregistered agent (400), a non-mintable agent or owner mismatch
- * (403), the workspace gone (404) or terminated (412).
+ * request or unregistered agent (400), the workspace gone (404) or
+ * terminated (412).
+ *
+ * 403 is deliberately NOT here (F0, 2026-12). It used to be — "a non-mintable
+ * agent or owner mismatch" — but the same status was also how the public mint
+ * refused a request that merely INCLUDED an `a2a.*` scope, so one unmintable
+ * scope in the discovered universe cost the agent every Studio tool for the
+ * whole session. A 403 now retries on a capped backoff (`refusalBackoffMs`):
+ * a genuinely lasting refusal costs one request per `MAX_REFUSAL_BACKOFF_MS`,
+ * and a server-side fix reaches a running agent without a restart.
  */
 function isPermanentStatus(status: number): boolean {
-  return status === 400 || status === 403 || status === 404 || status === 412;
+  return status === 400 || status === 404 || status === 412;
+}
+
+/** The delay before retry `consecutiveRefusals` (1-based): the transient base,
+ *  doubling per consecutive refusal, capped. A zero base (tests) stays zero. */
+function refusalBackoffMs(consecutiveRefusals: number, baseMs: number, maxMs: number): number {
+  const exponent = Math.min(Math.max(consecutiveRefusals - 1, 0), 30);
+  return Math.min(baseMs * 2 ** exponent, maxMs);
+}
+
+/** Server-supplied text going into a log line: one line, bounded. It is an
+ *  error string or scope name — never a credential — but it is still not
+ *  ours, so it does not get to flood or forge log lines. */
+function logSafe(value: unknown, max = 200): string {
+  const text = String(value).replace(/[\r\n\t]+/g, ' ');
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/** Scope names out of a mint body's `refusedScopes` (`[{ scope, reason }]`,
+ *  common-api #5027); tolerates bare strings, ignores anything else. */
+function refusedScopeNames(body: any): string[] {
+  if (!Array.isArray(body?.refusedScopes)) return [];
+  const names: string[] = [];
+  for (const entry of body.refusedScopes) {
+    const name = typeof entry === 'string' ? entry : entry?.scope;
+    if (typeof name === 'string' && name) names.push(logSafe(name, 100));
+  }
+  return names;
 }
 
 /** After a failed mint, answer from memory for this long instead of hitting
@@ -262,20 +331,84 @@ class RequestTracker {
   }
 }
 
-/** Fetches the full universe of valid scope names from the public,
- *  unauthenticated `GET /v1/mcp/scopes` — see this file's header comment
- *  for why the mint request asks for all of them rather than a hardcoded
- *  subset (the mint route itself narrows to what `agentId` is actually
- *  allowed). */
-async function fetchAllScopes(apiUrl: string, fetchImpl: FetchImpl, tracker: RequestTracker): Promise<string[]> {
+/**
+ * The interactive-A2A scope family, for servers that publish no `issuance`
+ * map. Mirrors common-api's `isA2AMcpScope` / `A2A_MCP_SCOPE_NAMES`
+ * (`common-api/src/types/mcp.ts`) — the predicate the public mint refuses on
+ * and #5027 derives `issuance: 'interactive-a2a'` from. Every name in that
+ * list is `a2a.`-prefixed; a prefix match also covers an `a2a.*` scope added
+ * there later, which is the safe direction to be wrong in. Keep the two
+ * aligned if that list ever gains a non-`a2a.` name.
+ */
+export function isInteractiveA2AScope(scope: string): boolean {
+  return scope.startsWith('a2a.');
+}
+
+/** The `issuance` values this client knows. Anything else is excluded. */
+const KNOWN_ISSUANCE = new Set(['public', 'interactive-a2a', 'server-minted']);
+
+/**
+ * Picks the scopes to ask `POST /v1/mcp/tokens` for out of a
+ * `GET /v1/mcp/scopes` body.
+ *
+ * - With a usable `issuance` map (a plain object; common-api #5027 and later):
+ *   ONLY the scopes it marks `public`. Everything else is excluded — the known
+ *   non-public kinds silently, and an UNKNOWN value (or a scope missing from
+ *   the map) FAIL-CLOSED, reported through `onUnknown` so it can be logged.
+ *   A new issuance kind is far more likely to be a new restriction than a new
+ *   way to be public, and requesting a scope the mint refuses is exactly how
+ *   F0 began.
+ * - Without one (absent, or not a plain object — every server before #5027,
+ *   i.e. production today): every listed scope EXCEPT the interactive-A2A
+ *   family (`isInteractiveA2AScope`). Requesting ALL of them is the F0 bug:
+ *   a pre-#5027 mint 403s the whole request for a single `a2a.*` scope. The
+ *   mint narrows the rest to the agent's own allowance, as the header
+ *   comment describes.
+ */
+export function selectMintableScopes(
+  body: { scopes: string[]; issuance?: unknown },
+  onUnknown: (scope: string, value: unknown) => void = () => {},
+): { scopes: string[]; usedIssuance: boolean } {
+  const issuance = body.issuance;
+  if (typeof issuance !== 'object' || issuance === null || Array.isArray(issuance)) {
+    return { scopes: body.scopes.filter((scope) => !isInteractiveA2AScope(scope)), usedIssuance: false };
+  }
+  const map = issuance as Record<string, unknown>;
+  const scopes: string[] = [];
+  for (const scope of body.scopes) {
+    const value = Object.prototype.hasOwnProperty.call(map, scope) ? map[scope] : undefined;
+    if (value === 'public') scopes.push(scope);
+    else if (typeof value !== 'string' || !KNOWN_ISSUANCE.has(value)) onUnknown(scope, value);
+  }
+  return { scopes, usedIssuance: true };
+}
+
+/** Fetches the scope universe from the public, unauthenticated
+ *  `GET /v1/mcp/scopes` and narrows it to what the public mint can grant
+ *  (`selectMintableScopes`) — see this file's header comment for why the mint
+ *  request is built from discovery rather than a hardcoded subset. */
+async function fetchMintableScopes(
+  apiUrl: string,
+  fetchImpl: FetchImpl,
+  tracker: RequestTracker,
+  onUnknown: (scope: string, value: unknown) => void,
+): Promise<string[]> {
   return tracker.run(async (signal) => {
     const res = await fetchImpl(`${apiUrl.replace(/\/+$/, '')}/v1/mcp/scopes`, { signal });
     if (!res.ok) throw new TokenUnavailableError(`scope discovery failed: HTTP ${res.status}`, isPermanentStatus(res.status));
     const body = (await res.json()) as any;
-    if (!Array.isArray(body?.scopes) || body.scopes.length === 0) {
+    if (!Array.isArray(body?.scopes) || body.scopes.length === 0 || !body.scopes.every((s: unknown) => typeof s === 'string')) {
       throw new TokenUnavailableError('scope discovery returned an unexpected shape');
     }
-    return body.scopes as string[];
+    const { scopes } = selectMintableScopes(body, onUnknown);
+    if (scopes.length === 0) {
+      // Nothing to ask for. Not a mint call that is certain to be refused —
+      // a clear error instead, retried on the refusal backoff in case the
+      // server's advertisement changes.
+      const detail = `GET /v1/mcp/scopes lists ${body.scopes.length} scope(s) but none of them is publicly mintable`;
+      throw new TokenUnavailableError(`no publicly mintable MCP scopes: ${detail}`, false, undefined, { detail });
+    }
+    return scopes;
   });
 }
 
@@ -301,11 +434,29 @@ function makeTokenCache(
   fetchImpl: FetchImpl,
   tracker: RequestTracker,
   mintFailureBackoffMs: number,
+  maxRefusalBackoffMs: number,
+  now: () => number,
+  log: (line: string) => void,
 ) {
   let cached: MintResult | undefined;
 
+  // Each distinct unknown issuance value is reported ONCE per proxy, not once
+  // per mint (a mint happens about every 45s for this scope set).
+  const reportedUnknownIssuance = new Set<string>();
+  function onUnknownIssuance(scope: string, value: unknown): void {
+    const key = value === undefined ? '(missing)' : logSafe(JSON.stringify(value), 60);
+    if (reportedUnknownIssuance.has(key)) return;
+    reportedUnknownIssuance.add(key);
+    log(`yolo-bridge: GET /v1/mcp/scopes marks scope ${logSafe(scope, 100)} with issuance ${key}, which this yolo-bridge does not know — not requesting it (or any other scope marked ${key}).`);
+  }
+
+  // `refusedScopes` on a SUCCESSFUL mint (common-api #5027 grants the public
+  // subset of a mixed request) is logged once per distinct set: it is
+  // expected, steady-state information, not an error to repeat every mint.
+  let lastGrantedWithRefusals: string | undefined;
+
   async function mint(): Promise<MintResult> {
-    const scopes = await fetchAllScopes(apiUrl, fetchImpl, tracker);
+    const scopes = await fetchMintableScopes(apiUrl, fetchImpl, tracker, onUnknownIssuance);
     return tracker.run(async (signal) => {
       // Inside the tracked call, and abortable: the getter may be renewing the
       // account token, and the startup timeout's `abortAll()` must be able to
@@ -325,11 +476,26 @@ function makeTokenCache(
       });
       if (!res.ok) {
         let message = `HTTP ${res.status}`;
+        let errorBody: any;
         try {
-          const body = (await res.json()) as any;
-          if (typeof body?.error === 'string') message = body.error;
+          errorBody = (await res.json()) as any;
+          if (typeof errorBody?.error === 'string') message = errorBody.error;
         } catch {
           /* keep the HTTP-status fallback */
+        }
+        if (res.status === 403) {
+          // Only fields common-api documents as diagnostic — never the request
+          // or response headers, never anything token-shaped.
+          const parts = [`HTTP 403`];
+          const code = errorBody?.code;
+          const reason = errorBody?.reason;
+          if (typeof code === 'string' && code) parts.push(`code ${logSafe(code, 60)}`);
+          if (typeof reason === 'string' && reason) parts.push(`reason ${logSafe(reason, 60)}`);
+          if (typeof errorBody?.error === 'string') parts.push(logSafe(errorBody.error));
+          const refused = refusedScopeNames(errorBody);
+          if (refused.length > 0) parts.push(`refused scopes: ${refused.join(', ')}`);
+          const detail = parts.join('; ');
+          throw new TokenUnavailableError(`mint refused: ${detail}`, false, undefined, { status: 403, detail });
         }
         throw new TokenUnavailableError(`mint failed: ${message}`, isPermanentStatus(res.status));
       }
@@ -337,6 +503,12 @@ function makeTokenCache(
       if (typeof body?.token !== 'string' || typeof body?.expiresAt !== 'string') {
         throw new TokenUnavailableError('mint returned an unexpected shape');
       }
+      const refused = refusedScopeNames(body);
+      const refusedKey = refused.slice().sort().join(', ');
+      if (refused.length > 0 && refusedKey !== lastGrantedWithRefusals) {
+        log(`yolo-bridge: MCP token minted without ${refused.length} scope(s) the public mint does not grant: ${refusedKey}.`);
+      }
+      lastGrantedWithRefusals = refused.length > 0 ? refusedKey : undefined;
       return { token: body.token, expiresAtMs: new Date(body.expiresAt).getTime() };
     });
   }
@@ -363,26 +535,51 @@ function makeTokenCache(
   // minted (an outage, a login being renewed) costs common-api one scope
   // fetch + mint per backoff window rather than one per tool call.
   let failure: { until: number; message: string } | undefined;
+  // REFUSED mints in a row (see `TokenUnavailableError.refused`) — drives the
+  // escalating backoff; reset by a success or by any non-refusal failure.
+  let consecutiveRefusals = 0;
+  let lastRefusalDelayMs: number | undefined;
 
   return {
     async getToken(): Promise<string> {
-      if (cached && Date.now() < cached.expiresAtMs - REFRESH_BUFFER_MS) return cached.token;
-      if (failure && Date.now() < failure.until) {
+      if (cached && now() < cached.expiresAtMs - REFRESH_BUFFER_MS) return cached.token;
+      if (failure && now() < failure.until) {
         // An early refresh failed, but the token it was replacing may still
         // be valid for the rest of its life — use it rather than 503.
-        if (cached && Date.now() < cached.expiresAtMs) return cached.token;
-        throw new TokenUnavailableError(failure.message, false, failure.until - Date.now());
+        if (cached && now() < cached.expiresAtMs) return cached.token;
+        throw new TokenUnavailableError(failure.message, false, failure.until - now());
       }
       try {
         cached = await mintOnce();
         failure = undefined;
+        if (consecutiveRefusals > 0) {
+          log(`yolo-bridge: MCP token minted after ${consecutiveRefusals} refused attempt(s) — Studio tools are available.`);
+        }
+        consecutiveRefusals = 0;
+        lastRefusalDelayMs = undefined;
         return cached.token;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        failure = { until: Date.now() + mintFailureBackoffMs, message };
-        if (cached && Date.now() < cached.expiresAtMs) return cached.token;
+        let backoffMs = mintFailureBackoffMs;
+        if (err instanceof TokenUnavailableError && err.refused) {
+          consecutiveRefusals += 1;
+          backoffMs = refusalBackoffMs(consecutiveRefusals, mintFailureBackoffMs, maxRefusalBackoffMs);
+          // One line per backoff TRANSITION (first refusal, each escalation,
+          // reaching the cap) — not one per tool call, and not one per retry
+          // once the delay has stopped changing.
+          if (backoffMs !== lastRefusalDelayMs) {
+            const capped = backoffMs >= maxRefusalBackoffMs ? ' (the maximum)' : '';
+            log(`yolo-bridge: MCP token unavailable — common-api refused the mint (${err.refused.detail}); retrying in ${Math.round(backoffMs / 1000)}s${capped}.`);
+            lastRefusalDelayMs = backoffMs;
+          }
+        } else {
+          consecutiveRefusals = 0;
+          lastRefusalDelayMs = undefined;
+        }
+        failure = { until: now() + backoffMs, message };
+        if (cached && now() < cached.expiresAtMs) return cached.token;
         if (err instanceof TokenUnavailableError && err.permanent) throw err;
-        throw new TokenUnavailableError(message, false, mintFailureBackoffMs);
+        throw new TokenUnavailableError(message, false, backoffMs, err instanceof TokenUnavailableError ? err.refused : undefined);
       }
     },
     async forceRefresh(): Promise<string> {
@@ -399,11 +596,13 @@ function makeTokenCache(
  * The startup mint decides only ONE thing — whether this agent can EVER get
  * MCP access:
  *
- * - A PERMANENT refusal (400/403/404/412: unregistered or non-mintable agent,
+ * - A PERMANENT refusal (400/404/412: unregistered agent, bad request,
  *   workspace gone or terminated — see `isPermanentStatus`) returns
  *   `undefined`, and the agent starts without MCP flags.
  * - A TRANSIENT failure (network, timeout, a 401 while the daemon is still
- *   renewing the account token, 429, 5xx) still starts the proxy. The agent
+ *   renewing the account token, 429, 5xx) — or a REFUSED one (403, no
+ *   publicly mintable scope; retried on a longer, capped backoff — see
+ *   `isPermanentStatus` for why 403 moved here) — still starts the proxy. The agent
  *   reads its MCP config only at launch, so a proxy started any later could
  *   never reach it. Started now, the handshake and `tools/list` pass straight
  *   through (they carry no token — see `needsToken`), and `tools/call` gets a
@@ -423,6 +622,9 @@ export async function startMcpProxy(opts: McpProxyOptions): Promise<McpProxyHand
   const tokenCache = makeTokenCache(
     opts.apiUrl, opts.getAccessToken, opts.workspaceId, opts.agentId, opts.callerTileId, fetchImpl, tracker,
     opts.mintFailureBackoffMs ?? MINT_FAILURE_BACKOFF_MS,
+    opts.mintRefusalBackoffMaxMs ?? MAX_REFUSAL_BACKOFF_MS,
+    opts.now ?? Date.now,
+    log,
   );
 
   // Bounded (STARTUP_MINT_TIMEOUT_MS): a stalled scope-discovery/mint fetch

@@ -29,17 +29,38 @@ import {
   claudeMcpConfigJson,
   probeAgentHelp,
   helpAdvertisesFlag,
+  helpProbeCommand,
   MCP_SERVER_NAME,
   SECRET_TEMPLATE,
   TOOL_PERMISSION_PATTERN,
 } from './agent-mcp-args.js';
 import { SECRET_HEADER, SECRET_ENV_VAR } from './mcp-proxy.js';
+import { resolveAgentBinary } from './resolve-agent-binary.js';
 
 const PROXY_URL = 'http://127.0.0.1:41234/mcp';
 
+const IS_WINDOWS = process.platform === 'win32';
+
+/**
+ * Windows only: a REAL `.cmd` (what npm installs, and what
+ * resolve-agent-binary picks) that runs `jsBody` from a sibling `.js` under
+ * this very node binary. Windows has no exec bit and ignores shebangs, so the
+ * POSIX `#!/bin/sh` fakes below cannot run there.
+ */
+function windowsCmdBinary(dir: string, name: string, jsBody: string): string {
+  writeFileSync(join(dir, `${name}.js`), jsBody);
+  const cmd = join(dir, `${name}.cmd`);
+  writeFileSync(cmd, `@"${process.execPath}" "%~dp0${name}.js" %*\r\n@exit /b %ERRORLEVEL%\r\n`);
+  return cmd;
+}
+
 /** Writes a REAL executable script that prints `helpText` for any
- *  invocation. Returns its absolute path. */
+ *  invocation. Returns its absolute path. POSIX keeps the original
+ *  `#!/bin/sh` heredoc; Windows gets the `.cmd` equivalent. */
 function fakeBinary(dir: string, name: string, helpText: string, opts: { exitCode?: number } = {}): string {
+  if (IS_WINDOWS) {
+    return windowsCmdBinary(dir, name, `process.stdout.write(${JSON.stringify(`${helpText}\n`)});\nprocess.exitCode = ${opts.exitCode ?? 0};\n`);
+  }
   const path = join(dir, name);
   writeFileSync(
     path,
@@ -113,9 +134,13 @@ describe('probeAgentHelp (real subprocesses only)', () => {
 
   it('a binary that prints nothing reports ok:false (there is no flag list to read)', () => {
     withTempDir((dir) => {
-      const bin = join(dir, 'silent');
-      writeFileSync(bin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-      chmodSync(bin, 0o755);
+      let bin = join(dir, 'silent');
+      if (IS_WINDOWS) {
+        bin = windowsCmdBinary(dir, 'silent', 'process.exitCode = 0;\n');
+      } else {
+        writeFileSync(bin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        chmodSync(bin, 0o755);
+      }
       assert.equal(probeAgentHelp(bin).ok, false);
     });
   });
@@ -127,6 +152,36 @@ describe('probeAgentHelp (real subprocesses only)', () => {
       assert.equal(probe.ok, true);
       assert.equal(helpAdvertisesFlag(probe.text, '--strict-mcp-config'), true);
     });
+  });
+});
+
+describe('helpProbeCommand (how --help is spawned)', () => {
+  it('spawns a POSIX binary directly, with no shell', () => {
+    assert.deepEqual(helpProbeCommand('/opt/bin/claude', 'linux'), { file: '/opt/bin/claude', args: ['--help'], verbatim: false });
+    assert.deepEqual(helpProbeCommand('/opt/bin/claude.cmd', 'darwin'), { file: '/opt/bin/claude.cmd', args: ['--help'], verbatim: false });
+  });
+
+  it('spawns a Windows .exe directly', () => {
+    const exe = 'C:\\tools\\claude.exe';
+    assert.deepEqual(helpProbeCommand(exe, 'win32'), { file: exe, args: ['--help'], verbatim: false });
+  });
+
+  it('runs a Windows .cmd/.bat through cmd.exe by absolute path, quoted, with AutoRun off', () => {
+    // Node refuses to spawn a batch file without a shell (EINVAL), which made
+    // every probe of npm's claude.cmd fail and dropped the MCP flags.
+    const cmd = 'C:\\Users\\j\\AppData\\Roaming\\npm\\claude.cmd';
+    assert.deepEqual(helpProbeCommand(cmd, 'win32', 'C:\\Windows'), {
+      file: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', `""${cmd}" --help"`],
+      verbatim: true,
+    });
+    assert.equal(helpProbeCommand('C:\\a & b (x86)\\run.BAT', 'win32')?.args[3], '""C:\\a & b (x86)\\run.BAT" --help"');
+  });
+
+  it('refuses a batch path with characters cmd.exe would still interpret inside quotes', () => {
+    for (const bad of ['C:\\a"b\\c.cmd', 'C:\\%PATH%\\c.cmd', 'C:\\a!b!\\c.cmd', 'C:\\a^b\\c.cmd', 'C:\\a\nb\\c.cmd']) {
+      assert.equal(helpProbeCommand(bad, 'win32'), undefined, bad);
+    }
   });
 });
 
@@ -384,6 +439,11 @@ describe('the real installed binaries accept what we build for them', () => {
   // `codex` this machine actually has. Skipped (not failed) where they are
   // absent, since this package must be testable on a machine with neither.
   function installedPath(bin: string): string | undefined {
+    if (IS_WINDOWS) {
+      // No `sh` here; ask the same resolver the daemon uses (→ claude.cmd).
+      const r = resolveAgentBinary(bin, process.env);
+      return r.ok ? r.path : undefined;
+    }
     try {
       return execFileSync('sh', ['-c', `command -v ${bin}`], { encoding: 'utf-8' }).trim() || undefined;
     } catch {

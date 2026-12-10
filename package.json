@@ -1,6 +1,6 @@
 {
   "name": "@yolo-labs/yolobridge",
-  "version": "0.37.1",
+  "version": "0.37.4",
   "description": "Attach your own local coding agent (Claude Code, Codex) to a YOLO Studio workspace as a first-class tile.",
   "license": "MIT",
   "repository": {
@@ -24,9 +24,9 @@
     "README.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "build": "npm run clean && tsc -p tsconfig.json",
     "test": "npm run build && node --test --test-reporter=spec dist/*.test.js",
-    "clean": "rm -rf dist"
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
   },
   "engines": {
     "node": ">=20"

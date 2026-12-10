@@ -901,10 +901,51 @@ function resolveRealpath(p: string | undefined): string | undefined {
 }
 const isMainModule = fileURLToPath(import.meta.url) === resolveRealpath(process.argv[1]);
 
+/**
+ * How long a finished `attach` may keep running after its teardown completed
+ * before `armExitSafetyNet` forces the exit. Comfortably longer than any
+ * legitimate tail: node-pty's Windows `kill()` waits up to 5s on its
+ * console-process-list helper, and its conout drain takes 1s.
+ */
+export const EXIT_SAFETY_NET_MS = 10_000;
+
+/**
+ * LAST-RESORT safety net for `attach`, in ADDITION to the real fix — never
+ * instead of it.
+ *
+ * `attach` owns long-lived native resources (a PTY, on Windows a ConPTY with
+ * its own worker thread; an HTTP server; stdin in flowing mode). If any one of
+ * them is not released, Node's event loop never drains and the CLI sits there
+ * forever after printing "stopped" — which is exactly what node-pty's ConPTY
+ * worker did on Windows in 0.37.3 (fixed at the source: `releaseExitedPty` in
+ * local-agent.ts). A hung CLI after a COMPLETED, clean teardown helps nobody:
+ * the attachment is already detached and every resource we know about is
+ * closed. So once teardown has finished, give the loop a generous grace to
+ * drain on its own, and if it has not, exit with the code we meant to exit
+ * with.
+ *
+ * The timer is `unref()`d: in the healthy case the loop drains first and the
+ * timer never fires. `YOLOBRIDGE_DEBUG_HANDLES=1` prints what is still alive
+ * at both points, so a regression is diagnosable instead of merely survived.
+ */
+function armExitSafetyNet(code: number): void {
+  const debug = process.env.YOLOBRIDGE_DEBUG_HANDLES === '1';
+  const liveResources = (): string => process.getActiveResourcesInfo().join(', ') || '(none)';
+  if (debug) process.stderr.write(`yolo-bridge: [debug] live resources after attach teardown: ${liveResources()}\n`);
+  const timer = setTimeout(() => {
+    if (debug) process.stderr.write(`yolo-bridge: [debug] still alive after ${EXIT_SAFETY_NET_MS}ms, forcing exit: ${liveResources()}\n`);
+    process.exit(code);
+  }, EXIT_SAFETY_NET_MS);
+  timer.unref();
+}
+
 if (isMainModule) {
   main()
     .then((code) => {
       process.exitCode = code;
+      // Only `attach` holds the resources this guards against, and only the
+      // real CLI process arms it — never a test that imports this module.
+      if (process.argv[2] === 'attach') armExitSafetyNet(code);
     })
     .catch((err) => {
       process.stderr.write(`yolo-bridge: unexpected error: ${err instanceof Error ? err.stack || err.message : String(err)}\n`);

@@ -74,6 +74,9 @@
  */
 
 import { spawnSync } from 'node:child_process';
+import * as path from 'node:path';
+
+import { resolveAgentBinary } from './resolve-agent-binary.js';
 import { SECRET_HEADER, SECRET_ENV_VAR } from './mcp-proxy.js';
 
 /** MCP server name the agent sees. Matches the in-pod writer
@@ -111,6 +114,37 @@ export interface AgentHelpProbe {
 }
 
 /**
+ * The process to spawn for `<bin> --help`.
+ *
+ * ⚠️ WINDOWS BATCH FILES. On Windows the resolved agent is normally npm's
+ * `claude.cmd` shim (resolve-agent-binary.ts). Node refuses to spawn a
+ * `.cmd`/`.bat` without a shell (EINVAL, since the CVE-2024-27980 fix), so a
+ * plain spawn made every Windows probe fail and the MCP flags were never
+ * detected. A batch file only runs under cmd.exe, so this runs
+ * `%SystemRoot%\System32\cmd.exe /d /s /c ""<bin>" --help"` — the same
+ * shape Node's own `shell: true` uses — with `/d` (no AutoRun) and a fixed
+ * argument. The path sits inside double quotes, where cmd.exe treats
+ * `& | < > ( )` literally; the characters it would still interpret there
+ * (`"`, `%`, `!`, `^`, line breaks) make this return undefined, so such a
+ * path is simply not probed (→ launch without MCP) rather than re-parsed.
+ */
+export function helpProbeCommand(
+  bin: string,
+  platform: NodeJS.Platform = process.platform,
+  systemRoot: string = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows',
+): { file: string; args: string[]; verbatim: boolean } | undefined {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) {
+    if (/["%!^\r\n]/.test(bin)) return undefined;
+    return {
+      file: path.win32.join(systemRoot, 'System32', 'cmd.exe'),
+      args: ['/d', '/s', '/c', `""${bin}" --help"`],
+      verbatim: true,
+    };
+  }
+  return { file: bin, args: ['--help'], verbatim: false };
+}
+
+/**
  * Runs `<bin> --help` for real and returns what it printed.
  *
  * Deliberately a REAL subprocess with no injection seam (this package's
@@ -125,15 +159,31 @@ export interface AgentHelpProbe {
  * MCP rather than risk a dead tile.
  */
 export function probeAgentHelp(bin: string): AgentHelpProbe {
+  // On Windows, resolve first, exactly as the agent spawn does (cli.ts): the
+  // OS's own spawn search tries only .com/.exe, so a bare `claude` (or an
+  // extensionless `--agent` path) never reaches npm's `claude.cmd`, and the
+  // probe — and with it every MCP flag — silently failed. POSIX keeps the
+  // plain execvp-style lookup it always had.
+  let target = bin;
+  if (process.platform === 'win32') {
+    const resolved = resolveAgentBinary(bin, process.env);
+    if (resolved.ok) target = resolved.path;
+  }
+  const command = helpProbeCommand(target);
+  if (!command) return { ok: false, text: '' };
   let result;
   try {
-    result = spawnSync(bin, ['--help'], {
+    result = spawnSync(command.file, command.args, {
       encoding: 'utf-8',
       timeout: HELP_PROBE_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'pipe'],
       // Never a shell: `bin` can be an operator-supplied path (`--agent
       // /opt/bin/claude`) and must not be re-interpreted as a command line.
+      // (The Windows batch-file case below runs cmd.exe EXPLICITLY, with a
+      // fixed command line built from a validated path.)
       shell: false,
+      windowsVerbatimArguments: command.verbatim,
+      windowsHide: true,
     });
   } catch {
     return { ok: false, text: '' };

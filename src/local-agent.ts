@@ -206,6 +206,10 @@ export interface StartLocalAgentOptions {
   onDetachRequested?: () => void;
   /** Test injection point — swap the real `node-pty` spawn for a fake IPty. */
   spawnImpl?: PtySpawnImpl;
+  /** Test injection point — defaults to `process.platform`. Decides whether
+   *  an agent that exited ON ITS OWN still needs its PTY released
+   *  (see `releaseExitedPty`). */
+  platform?: NodeJS.Platform;
 }
 
 export interface LocalAgentHandle {
@@ -1071,9 +1075,13 @@ export function startLocalAgent(opts: StartLocalAgentOptions = {}): LocalAgentHa
     state.stdinListener = stdinListener;
   }
 
+  const platform = opts.platform ?? process.platform;
   ptyProcess.onExit(({ exitCode, signal }) => {
     teardownStdio(state);
     if (current === state) current = undefined;
+    // `current` is cleared above, so cli.ts's unconditional `stopLocalAgent()`
+    // is a no-op on this path — the PTY must be released HERE or nowhere.
+    releaseExitedPty(ptyProcess, platform);
     opts.onExit?.({ exitCode, signal });
   });
 
@@ -1137,6 +1145,37 @@ function handleLocalResize(state: LocalAgentState): void {
     state.ptyProcess.resize(cols, rows);
   } catch {
     // The child is already gone; onExit will clear `current`.
+  }
+}
+
+/**
+ * Releases the native resources of a PTY whose child has ALREADY exited.
+ *
+ * Real bug (found 2026-12-07 on the Windows gate for 0.37.3): on Windows a
+ * full `attach` ran its whole lifecycle — agent exited 0, "detaching...",
+ * "stopped (stopped)" — and then the process never exited. node-pty's ConPTY
+ * backend (1.1.0, `windowsPtyAgent.js` / `windowsConoutConnection.js`) drains
+ * the agent's output through a `worker_threads` Worker that runs a `net`
+ * server on a named pipe. That server never closes on its own, so the Worker
+ * never ends, and a live Worker keeps the parent's event loop alive. The
+ * ONLY thing that terminates it (and closes the pseudoconsole, via
+ * `ClosePseudoConsole`) is `kill()` — the child exiting does not. On the
+ * agent-exit path nothing called `kill()`: the `onExit` handler clears
+ * `current`, so `stopLocalAgent()` returned early. A real attach on Windows
+ * hung exactly like the test did.
+ *
+ * Windows only: there `kill()` on an exited ConPTY is the documented release
+ * path. On POSIX it is NOT harmless — `UnixTerminal.kill()` is a bare
+ * `process.kill(pid, 'SIGHUP')`, and once the child has been reaped that pid
+ * can belong to an unrelated process — and it is not needed: the unix PTY
+ * holds only the master fd's socket, which closes on the child's EIO.
+ */
+function releaseExitedPty(ptyProcess: IPty, platform: NodeJS.Platform): void {
+  if (platform !== 'win32') return;
+  try {
+    ptyProcess.kill();
+  } catch {
+    // Already released — nothing left to free.
   }
 }
 

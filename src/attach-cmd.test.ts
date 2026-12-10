@@ -17,6 +17,20 @@ import {
 import { getStatus, formatStatus } from './status-cmd.js';
 import { loadConnectionState, type ConnectionEvent } from './connection-state.js';
 import type { TimerImpl } from './heartbeat.js';
+import { currentUserSid, defaultAclDeps, ownerOnlyViolation, parseDacl } from './owner-only-acl.js';
+
+/**
+ * The file is readable by its owner only: mode 0600 on POSIX; on Windows,
+ * where the mode is a no-op (it reads back 0666), an owner-only ACL.
+ */
+function assertOwnerOnly(file: string, message: string): void {
+  if (process.platform === 'win32') {
+    const violation = ownerOnlyViolation(parseDacl(defaultAclDeps.readSddl(file)), currentUserSid(defaultAclDeps));
+    assert.equal(violation, undefined, `${message}: ${violation}`);
+    return;
+  }
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600, message);
+}
 
 const ENV = { HOME: '/home/yolo' };
 const AUTH: StoredAuth = { accessToken: 'at', refreshToken: 'rt', tokenType: 'Bearer', expiresAtMs: Date.now() + 3600_000 };
@@ -2225,7 +2239,7 @@ describe('runAttachDaemon — account login persistence and auto-renewal (card 0
       // Dropping it is what made the login expire with the ~24h access token:
       // the next `attach`, the picker and `workspaces` had nothing to renew with.
       assert.equal(loadAuth(home.env)?.refreshToken, 'account-rt');
-      assert.equal(fs.statSync(home.authFile).mode & 0o777, 0o600, 'it holds a durable credential, so 0600');
+      assertOwnerOnly(home.authFile, 'it holds a durable credential, so 0600 / owner-only');
     } finally {
       home.cleanup();
     }
@@ -2982,7 +2996,7 @@ describe('runAttachDaemon — account login persistence and auto-renewal (card 0
       assert.equal(atAttach?.scopedTokenExpiresAtMs, T0 + TTL_MS, 'without the expiry a restart cannot schedule around it');
       assert.equal(atAttach?.attachmentId, 'a1');
       // Same file, same posture as before this card — no new mode invented.
-      assert.equal(fs.statSync(home.attachmentFile).mode & 0o777, 0o600);
+      assertOwnerOnly(home.attachmentFile, 'the scoped credential is owner-only');
 
       clock = T0 + Math.floor(TTL_MS * 0.75) + 1;
       await tickUntil(timers, () => refreshCalls > 0);

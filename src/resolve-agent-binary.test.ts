@@ -23,10 +23,13 @@ function fakeFs(
       if (files[p] !== 'exec') throw new Error('EACCES');
     },
     constants: { X_OK: 1 },
+    // These cases are about the POSIX exec model (exec bit, shebangs), so they
+    // pin it — on a Windows host too. The Windows model is the last suite.
+    platform: 'linux',
   };
 }
 
-const PATH_ENV = { PATH: ['/usr/bin', '/opt/homebrew/bin', '/Users/j/.local/bin'].join(path.delimiter) };
+const PATH_ENV = { PATH: ['/usr/bin', '/opt/homebrew/bin', '/Users/j/.local/bin'].join(path.posix.delimiter) };
 
 describe('finding the agent binary', () => {
   it('returns the first PATH hit, in PATH order', () => {
@@ -37,7 +40,7 @@ describe('finding the agent binary', () => {
   });
 
   it('takes an explicit path at its word, without searching PATH', () => {
-    const io = fakeFs({ [path.resolve('/custom/claude')]: 'exec' });
+    const io = fakeFs({ [path.posix.resolve('/custom/claude')]: 'exec' });
     const r = resolveAgentBinary('/custom/claude', { PATH: '' }, io);
     assert.equal(r.ok, true);
   });
@@ -329,7 +332,7 @@ describe('things that must not be mistaken for a binary', () => {
     // A trailing ':' means "current directory" to some shells; spawning a
     // binary from wherever the operator happens to be is not a behaviour to
     // inherit by accident.
-    const io = fakeFs({ [path.join('', 'claude')]: 'exec' });
+    const io = fakeFs({ [path.posix.join('', 'claude')]: 'exec' });
     const r = resolveAgentBinary('claude', { PATH: '/usr/bin:' }, io);
     assert.equal(r.ok, false);
   });
