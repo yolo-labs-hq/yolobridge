@@ -18,10 +18,10 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 import {
@@ -36,6 +36,16 @@ import {
 } from './agent-mcp-args.js';
 import { SECRET_HEADER, SECRET_ENV_VAR } from './mcp-proxy.js';
 import { resolveAgentBinary } from './resolve-agent-binary.js';
+
+// node:test runs this file in its own process. Replace the inherited value
+// before any agent probes, without reading or restoring it.
+const FAKE_PROXY_SECRET = 'f'.repeat(64);
+process.env[SECRET_ENV_VAR] = FAKE_PROXY_SECRET;
+
+function assertArgs(actual: string[], expected: string[]): void {
+  assert.equal(actual.length === expected.length && actual.every((arg, i) => arg === expected[i]),
+    true, 'MCP argument sequence changed');
+}
 
 const PROXY_URL = 'http://127.0.0.1:41234/mcp';
 
@@ -206,7 +216,7 @@ describe('buildAgentMcpArgs — claude', () => {
       assert.equal(result.ok, true);
       if (!result.ok) return;
 
-      assert.deepEqual(result.args, [
+      assertArgs(result.args, [
         '--mcp-config',
         claudeMcpConfigJson(PROXY_URL),
         '--strict-mcp-config',
@@ -216,8 +226,9 @@ describe('buildAgentMcpArgs — claude', () => {
 
       // The value passed is a JSON *string*, not a path to anything —
       // proving no file is involved at all.
-      const parsed = JSON.parse(result.args[1]);
-      assert.deepEqual(parsed, {
+      let parsed;
+      try { parsed = JSON.parse(result.args[1]); } catch { throw new Error('invalid inline MCP configuration'); }
+      assert.equal(isDeepStrictEqual(parsed, {
         mcpServers: {
           [MCP_SERVER_NAME]: {
             type: 'http',
@@ -225,7 +236,7 @@ describe('buildAgentMcpArgs — claude', () => {
             headers: { [SECRET_HEADER]: SECRET_TEMPLATE },
           },
         },
-      });
+      }), true, 'inline MCP configuration changed');
     });
   });
 
@@ -244,7 +255,7 @@ describe('buildAgentMcpArgs — claude', () => {
         const after = result.args[at + 2];
         assert.ok(
           after === undefined || after.startsWith('-'),
-          `${variadic}'s value must be followed by a flag or nothing, got ${JSON.stringify(after)}`,
+          `${variadic}'s value must be followed by a flag or nothing`,
         );
       }
     });
@@ -294,7 +305,7 @@ describe('buildAgentMcpArgs — claude', () => {
       const result = buildAgentMcpArgs({ agentId: 'claude', agentBin: bin, proxyUrl: PROXY_URL });
       assert.equal(result.ok, true, 'a missing permission flag must not cost us MCP entirely');
       if (!result.ok) return;
-      assert.deepEqual(result.args, ['--mcp-config', claudeMcpConfigJson(PROXY_URL), '--strict-mcp-config']);
+      assertArgs(result.args, ['--mcp-config', claudeMcpConfigJson(PROXY_URL), '--strict-mcp-config']);
       assert.equal(result.args.includes(TOOL_PERMISSION_PATTERN), false);
     });
   });
@@ -324,7 +335,7 @@ describe('buildAgentMcpArgs — codex', () => {
       const result = buildAgentMcpArgs({ agentId: 'codex', agentBin: bin, proxyUrl: PROXY_URL });
       assert.equal(result.ok, true);
       if (!result.ok) return;
-      assert.deepEqual(result.args, [
+      assertArgs(result.args, [
         '-c',
         `mcp_servers.yolo-studio.url="${PROXY_URL}"`,
         '-c',
@@ -373,63 +384,44 @@ describe('SECURITY: the literal secret never reaches argv', () => {
   // Each assertion is PAIRED with a positive one (the reference IS there),
   // so an argv that became empty — or a builder that stopped emitting MCP
   // config entirely — fails instead of passing vacuously.
-  const originalSecret = process.env[SECRET_ENV_VAR];
-
-  function withSecretInEnv<T>(fn: (secret: string) => T): T {
-    // A realistic per-attach secret, present in the environment exactly as
-    // it is at spawn time — so a builder that reads it would find it.
-    const secret = randomBytes(32).toString('hex');
-    process.env[SECRET_ENV_VAR] = secret;
-    try {
-      return fn(secret);
-    } finally {
-      if (originalSecret === undefined) delete process.env[SECRET_ENV_VAR];
-      else process.env[SECRET_ENV_VAR] = originalSecret;
-    }
-  }
-
   it('claude argv carries the ${VAR} template, and nowhere the secret itself', () => {
     withTempDir((dir) => {
-      withSecretInEnv((secret) => {
-        const bin = fakeBinary(dir, 'claude', MODERN_CLAUDE_HELP);
-        const result = buildAgentMcpArgs({ agentId: 'claude', agentBin: bin, proxyUrl: PROXY_URL });
-        assert.equal(result.ok, true);
-        if (!result.ok) return;
+      const bin = fakeBinary(dir, 'claude', MODERN_CLAUDE_HELP);
+      const result = buildAgentMcpArgs({ agentId: 'claude', agentBin: bin, proxyUrl: PROXY_URL });
+      assert.equal(result.ok, true);
+      if (!result.ok) return;
 
-        // Positive half — it actually happened: MCP really is configured,
-        // via a real reference to the variable.
-        assert.equal(
-          result.args.some((a) => a.includes(SECRET_TEMPLATE)),
-          true,
-          'claude argv must carry the ${YOLOBRIDGE_MCP_PROXY_SECRET} template',
-        );
-        // Negative half — the security property itself.
-        for (const arg of result.args) {
-          assert.equal(arg.includes(secret), false, `argv element leaked the secret: ${arg}`);
-        }
-        assert.equal(result.args.join('\x00').includes(secret), false, 'no argv element may contain the secret');
-      });
+      // Positive half — it actually happened: MCP really is configured,
+      // via a real reference to the variable.
+      assert.equal(
+        result.args.some((a) => a.includes(SECRET_TEMPLATE)),
+        true,
+        'claude argv must carry the ${YOLOBRIDGE_MCP_PROXY_SECRET} template',
+      );
+      // Negative half — the security property itself.
+      for (const arg of result.args) {
+        assert.equal(arg.includes(FAKE_PROXY_SECRET), false, 'argv element must omit the secret');
+      }
+      assert.equal(result.args.join('\x00').includes(FAKE_PROXY_SECRET), false, 'no argv element may contain the secret');
     });
   });
 
   it('codex argv carries the env var NAME, and nowhere the secret itself', () => {
     withTempDir((dir) => {
-      withSecretInEnv((secret) => {
-        const bin = fakeBinary(dir, 'codex', MODERN_CODEX_HELP);
-        const result = buildAgentMcpArgs({ agentId: 'codex', agentBin: bin, proxyUrl: PROXY_URL });
-        assert.equal(result.ok, true);
-        if (!result.ok) return;
+      const bin = fakeBinary(dir, 'codex', MODERN_CODEX_HELP);
+      const result = buildAgentMcpArgs({ agentId: 'codex', agentBin: bin, proxyUrl: PROXY_URL });
+      assert.equal(result.ok, true);
+      if (!result.ok) return;
 
-        assert.equal(
-          result.args.some((a) => a.includes(`bearer_token_env_var="${SECRET_ENV_VAR}"`)),
-          true,
-          'codex argv must name the env var to read the bearer token from',
-        );
-        for (const arg of result.args) {
-          assert.equal(arg.includes(secret), false, `argv element leaked the secret: ${arg}`);
-        }
-        assert.equal(result.args.join('\x00').includes(secret), false, 'no argv element may contain the secret');
-      });
+      assert.equal(
+        result.args.some((a) => a.includes(`bearer_token_env_var="${SECRET_ENV_VAR}"`)),
+        true,
+        'codex argv must name the env var to read the bearer token from',
+      );
+      for (const arg of result.args) {
+        assert.equal(arg.includes(FAKE_PROXY_SECRET), false, 'argv element must omit the secret');
+      }
+      assert.equal(result.args.join('\x00').includes(FAKE_PROXY_SECRET), false, 'no argv element may contain the secret');
     });
   });
 });
@@ -455,7 +447,7 @@ describe('the real installed binaries accept what we build for them', () => {
     const bin = installedPath('claude');
     if (!bin) return t.skip('claude is not installed on this machine');
     const result = buildAgentMcpArgs({ agentId: 'claude', agentBin: bin, proxyUrl: PROXY_URL });
-    assert.equal(result.ok, true, `the installed claude should support inline MCP config: ${JSON.stringify(result)}`);
+    assert.equal(result.ok, true, 'installed Claude must support inline MCP config');
     if (!result.ok) return;
     assert.equal(result.args.includes('--strict-mcp-config'), true);
   });
@@ -464,6 +456,6 @@ describe('the real installed binaries accept what we build for them', () => {
     const bin = installedPath('codex');
     if (!bin) return t.skip('codex is not installed on this machine');
     const result = buildAgentMcpArgs({ agentId: 'codex', agentBin: bin, proxyUrl: PROXY_URL });
-    assert.equal(result.ok, true, `the installed codex should support -c overrides: ${JSON.stringify(result)}`);
+    assert.equal(result.ok, true, 'installed Codex must support -c overrides');
   });
 });

@@ -26,6 +26,7 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import * as http from 'node:http';
 import { spawn } from 'node:child_process';
 import {
@@ -38,6 +39,12 @@ import type { AddressInfo } from 'node:net';
 
 const cliPath = fileURLToPath(new URL('./cli.js', import.meta.url));
 const WORKSPACE_ID = 'a'.repeat(24);
+const PROXY_SECRET_ENV = 'YOLOBRIDGE_MCP_PROXY_SECRET';
+const FAKE_INHERITED_PROXY_SECRET = 'e'.repeat(64);
+
+function parseFixtureJson(text: string): any {
+  try { return JSON.parse(text); } catch { throw new Error('invalid attach fixture JSON'); }
+}
 
 /** Recursive snapshot of every path under `root`, with file contents and
  *  mode. Deliberately not "is `.mcp.json` absent?" — the acceptance claim
@@ -85,7 +92,6 @@ interface Recorded {
   secretFromEnv: string;
   proxyUrl: string;
   proxyStatus: number;
-  proxyBody: string;
   strictFlagPresent: boolean;
 }
 
@@ -119,7 +125,6 @@ async function main() {
     secretFromEnv: process.env.YOLOBRIDGE_MCP_PROXY_SECRET || '',
     proxyUrl: '',
     proxyStatus: 0,
-    proxyBody: '',
     strictFlagPresent: argv.includes('--strict-mcp-config'),
   };
   try {
@@ -139,9 +144,9 @@ async function main() {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'studio_list_tiles', arguments: {} } }),
     });
     record.proxyStatus = res.status;
-    record.proxyBody = await res.text();
-  } catch (err) {
-    record.proxyBody = 'ERROR: ' + (err && err.stack ? err.stack : String(err));
+    await res.text();
+  } catch {
+    record.proxyStatus = 0;
   }
   fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(record));
   process.stdout.write('fake-claude done\\n');
@@ -191,7 +196,6 @@ async function main() {
     secretFromEnv: process.env.YOLOBRIDGE_MCP_PROXY_SECRET || '',
     proxyUrl: '',
     proxyStatus: 0,
-    proxyBody: '',
     strictFlagPresent: false,
   };
   try {
@@ -204,9 +208,9 @@ async function main() {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'studio_list_tiles', arguments: {} } }),
     });
     record.proxyStatus = res.status;
-    record.proxyBody = await res.text();
-  } catch (err) {
-    record.proxyBody = 'ERROR: ' + (err && err.stack ? err.stack : String(err));
+    await res.text();
+  } catch {
+    record.proxyStatus = 0;
   }
   fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(record));
   process.stdout.write('fake-codex done\\n');
@@ -236,7 +240,7 @@ if (argv.includes('--help')) {
 // and the tile is dead.
 for (const arg of argv) {
   if (arg.startsWith('-')) {
-    process.stderr.write('error: unexpected argument ' + arg + '\\n');
+    process.stderr.write('error: unexpected argument\\n');
     process.exit(2);
   }
 }
@@ -245,7 +249,6 @@ fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({
   secretFromEnv: process.env.YOLOBRIDGE_MCP_PROXY_SECRET || '',
   proxyUrl: '',
   proxyStatus: 0,
-  proxyBody: '',
   strictFlagPresent: false,
 }));
 process.stdout.write('ancient-claude launched\\n');
@@ -383,6 +386,11 @@ function runAttach(
   agent: { bin: string; id: string } = { bin: 'fake-claude', id: 'claude' },
   agentArgs: string[] = [],
 ): Promise<{ code: number | null; stdout: string }> {
+  // Filter names before reading values, including differently cased Windows keys.
+  const env = Object.fromEntries(Object.keys(process.env)
+    .filter(name => name.toUpperCase() !== PROXY_SECRET_ENV)
+    .map(name => [name, process.env[name]]));
+  if (agent.bin !== 'fake-ancient-claude') env[PROXY_SECRET_ENV] = FAKE_INHERITED_PROXY_SECRET;
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
@@ -390,7 +398,7 @@ function runAttach(
       {
         cwd: projectDir,
         env: {
-          ...process.env,
+          ...env,
           HOME: join(h.root, 'home'),
           YOLOBRIDGE_API_URL: h.baseUrl,
           YOLOBRIDGE_MCP_URL: h.baseUrl,
@@ -407,7 +415,7 @@ function runAttach(
     child.stdout.on('data', (d) => { stdout += String(d); });
     child.stderr.on('data', (d) => { stdout += String(d); });
     const killer = setTimeout(() => child.kill('SIGKILL'), 45_000);
-    child.on('error', reject);
+    child.on('error', () => reject(new Error('could not launch attach fixture')));
     child.on('exit', (code) => { clearTimeout(killer); resolve({ code, stdout }); });
   });
 }
@@ -421,14 +429,10 @@ function runAttach(
  * alive forever on Windows (0.37.3).
  */
 function assertExitedOnItsOwn(result: { code: number | null; stdout: string }): void {
-  assert.notEqual(result.code, null, `cli never exited on its own and had to be killed; output was:\n${result.stdout}`);
-  assert.match(result.stdout, /yolo-bridge: stopped \(stopped\)/, `cli should reach a clean stop; output was:\n${result.stdout}`);
-  assert.doesNotMatch(
-    result.stdout,
-    /forcing exit/,
-    `cli only exited because the safety net forced it — something still holds the event loop open; output was:\n${result.stdout}`,
-  );
-  assert.equal(result.code, 0, `cli should exit cleanly; output was:\n${result.stdout}`);
+  assert.notEqual(result.code, null, 'CLI did not exit on its own');
+  assert.equal(/yolo-bridge: stopped \(stopped\)/.test(result.stdout), true, 'CLI must reach a clean stop');
+  assert.equal(/forcing exit/.test(result.stdout), false, 'CLI exit safety net fired');
+  assert.equal(result.code, 0, 'CLI must exit cleanly');
 }
 
 describe('a full `yolo-bridge attach`', () => {
@@ -446,22 +450,22 @@ describe('a full `yolo-bridge attach`', () => {
     after_ = snapshot(h.projectDir);
     cliStdout = result.stdout;
     assertExitedOnItsOwn(result);
-    assert.ok(existsSync(h.recordPath), `the fake agent must have run and recorded; cli output was:\n${result.stdout}`);
-    recorded = JSON.parse(readFileSync(h.recordPath, 'utf-8')) as Recorded;
+    assert.ok(existsSync(h.recordPath), 'the fake agent must have run and recorded');
+    recorded = parseFixtureJson(readFileSync(h.recordPath, 'utf-8')) as Recorded;
   });
 
   it('writes NOTHING into the project tree — the directory is byte-for-byte unchanged', () => {
     // Guard against a vacuous pass: the snapshot must actually contain the
     // files we seeded, or "unchanged" would just be comparing two empty
     // objects.
-    assert.ok(Object.keys(before_).length >= 4, `snapshot should see the seeded project, got ${JSON.stringify(before_)}`);
+    assert.ok(Object.keys(before_).length >= 4, 'snapshot should see the seeded project');
     assert.ok('.mcp.json' in before_, 'the seeded operator-owned .mcp.json must be in the snapshot');
-    assert.deepEqual(after_, before_, 'attach must not create, modify, or delete anything in the project tree');
+    assert.equal(isDeepStrictEqual(after_, before_), true, 'attach must leave the project tree unchanged');
   });
 
   it("leaves the operator's own pre-existing .mcp.json untouched", () => {
-    const onDisk = JSON.parse(readFileSync(join(h.projectDir, '.mcp.json'), 'utf-8'));
-    assert.deepEqual(Object.keys(onDisk.mcpServers), ['operators-own-server']);
+    const onDisk = parseFixtureJson(readFileSync(join(h.projectDir, '.mcp.json'), 'utf-8'));
+    assert.equal(isDeepStrictEqual(Object.keys(onDisk.mcpServers), ['operators-own-server']), true);
   });
 
   it('never created a .claude/ trust directory either', () => {
@@ -469,33 +473,33 @@ describe('a full `yolo-bridge attach`', () => {
   });
 
   it('handed the agent inline --mcp-config plus --strict-mcp-config on its command line', () => {
-    assert.equal(recorded.argv.includes('--strict-mcp-config'), true, `argv was ${JSON.stringify(recorded.argv)}`);
+    assert.equal(recorded.argv.includes('--strict-mcp-config'), true, 'required MCP argument missing');
     const at = recorded.argv.indexOf('--mcp-config');
     assert.notEqual(at, -1);
-    const cfg = JSON.parse(recorded.argv[at + 1]);
-    assert.equal(cfg.mcpServers['yolo-studio'].type, 'http');
-    assert.match(cfg.mcpServers['yolo-studio'].url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
-    assert.equal(cfg.mcpServers['yolo-studio'].headers['x-yolobridge-proxy-secret'], '${YOLOBRIDGE_MCP_PROXY_SECRET}');
+    const cfg = parseFixtureJson(recorded.argv[at + 1]);
+    assert.equal(cfg?.mcpServers?.['yolo-studio']?.type === 'http', true);
+    assert.equal(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(cfg?.mcpServers?.['yolo-studio']?.url), true);
+    assert.equal(cfg?.mcpServers?.['yolo-studio']?.headers?.['x-yolobridge-proxy-secret'] === '${YOLOBRIDGE_MCP_PROXY_SECRET}', true);
     assert.equal(recorded.argv.includes('--allowedTools'), true);
     assert.equal(recorded.argv.includes('mcp__yolo-studio__*'), true);
   });
 
   it('forwards arbitrary arguments after -- unchanged to the real PTY child', () => {
-    assert.deepEqual(recorded.argv.slice(-6), [
+    assert.equal(JSON.stringify(recorded.argv.slice(-6)) === JSON.stringify([
       '--dangerously-skip-permissions', '--permission-mode', 'bypassPermissions',
       '--config', 'approval_policy="never"', 'literal; $(no-shell)',
-    ]);
+    ]), true, 'PTY argument forwarding changed');
   });
 
   it('SECURITY: the real per-attach secret reached the agent via the ENVIRONMENT and never via argv', () => {
     // Positive half — the secret genuinely exists and genuinely reached the
     // spawned process, so the negative half below is a real absence and not
     // an absence of anything to find.
-    assert.match(recorded.secretFromEnv, /^[0-9a-f]{32,}$/, 'the agent must inherit a real per-attach secret');
+    assert.equal(/^[0-9a-f]{32,}$/.test(recorded.secretFromEnv) && recorded.secretFromEnv !== FAKE_INHERITED_PROXY_SECRET, true, 'the agent must inherit a real per-attach secret');
     // Negative half — the security property. argv is world-readable via
     // `ps` / `/proc/<pid>/cmdline`; `/proc/<pid>/environ` is owner-only.
     for (const arg of recorded.argv) {
-      assert.equal(arg.includes(recorded.secretFromEnv), false, `argv leaked the secret: ${arg}`);
+      assert.equal(arg.includes(recorded.secretFromEnv), false, 'argv element must omit the secret');
     }
     assert.equal(recorded.argv.join(' ').includes(recorded.secretFromEnv), false);
     // And not into the CLI's own console output either.
@@ -503,16 +507,16 @@ describe('a full `yolo-bridge attach`', () => {
   });
 
   it('the agent reached the local proxy end to end, authenticated, and the call was forwarded upstream', () => {
-    assert.equal(recorded.proxyStatus, 200, `proxy call failed: ${recorded.proxyBody}`);
+    assert.equal(recorded.proxyStatus, 200, 'proxy call failed');
     // "It actually happened": a 200 from the proxy is only meaningful if
     // the request really was forwarded to the upstream MCP server.
     assert.equal(h.upstreamCalls.length, 1, 'exactly one tools/call should have reached the upstream');
     const upstream = h.upstreamCalls[0];
-    assert.match(upstream.body, /studio_list_tiles/);
+    assert.equal(upstream.body.includes('studio_list_tiles'), true);
     // The proxy injects its own delegated token and never forwards the
     // caller's proxy credential upstream.
-    assert.equal(upstream.secretHeader, undefined, 'the proxy secret must not be forwarded upstream');
-    assert.match(upstream.body, /delegated-token/);
+    assert.equal(upstream.secretHeader === undefined, true, 'the proxy secret must not be forwarded upstream');
+    assert.equal(upstream.body.includes('delegated-token'), true);
   });
 });
 
@@ -529,35 +533,35 @@ describe('a full `yolo-bridge attach` with codex', () => {
     after_ = snapshot(h.projectDir);
     assertExitedOnItsOwn(result);
     const recordPath = join(h.root, 'codex-record.json');
-    assert.ok(existsSync(recordPath), `the fake codex must have run; cli output was:\n${result.stdout}`);
-    recorded = JSON.parse(readFileSync(recordPath, 'utf-8')) as Recorded;
+    assert.ok(existsSync(recordPath), 'the fake codex must have run');
+    recorded = parseFixtureJson(readFileSync(recordPath, 'utf-8')) as Recorded;
 
-    assert.equal(recorded.proxyStatus, 200, `proxy rejected codex's bearer token: ${recorded.proxyBody}`);
+    assert.equal(recorded.proxyStatus, 200, 'proxy rejected Codex bearer authentication');
     // "It actually happened": the bearer-authenticated call really was
     // forwarded, with the proxy's own delegated token injected.
     assert.equal(h.upstreamCalls.length, upstreamBefore + 1, 'codex tools/call must reach the upstream');
-    assert.match(h.upstreamCalls[h.upstreamCalls.length - 1].body, /delegated-token/);
+    assert.equal(h.upstreamCalls.at(-1)?.body.includes('delegated-token'), true);
   });
 
   it('writes NOTHING into the project tree', () => {
     assert.ok(Object.keys(before_).length >= 4);
-    assert.deepEqual(after_, before_);
+    assert.equal(isDeepStrictEqual(after_, before_), true, 'attach must leave the project tree unchanged');
   });
 
   it('was configured with flat-TOML -c overrides naming the env var, not its value', () => {
     const url = recorded.argv[recorded.argv.indexOf('-c') + 1];
-    assert.match(url, /^mcp_servers\.yolo-studio\.url="http:\/\/127\.0\.0\.1:\d+\/mcp"$/);
+    assert.equal(/^mcp_servers\.yolo-studio\.url="http:\/\/127\.0\.0\.1:\d+\/mcp"$/.test(url), true);
     assert.equal(
       recorded.argv.includes('mcp_servers.yolo-studio.bearer_token_env_var="YOLOBRIDGE_MCP_PROXY_SECRET"'),
       true,
-      `argv was ${JSON.stringify(recorded.argv)}`,
+      'required MCP argument missing',
     );
   });
 
   it('SECURITY: the real per-attach secret reached codex via the ENVIRONMENT and never via argv', () => {
-    assert.match(recorded.secretFromEnv, /^[0-9a-f]{32,}$/, 'codex must inherit a real per-attach secret');
+    assert.equal(/^[0-9a-f]{32,}$/.test(recorded.secretFromEnv) && recorded.secretFromEnv !== FAKE_INHERITED_PROXY_SECRET, true, 'codex must inherit a real per-attach secret');
     for (const arg of recorded.argv) {
-      assert.equal(arg.includes(recorded.secretFromEnv), false, `argv leaked the secret: ${arg}`);
+      assert.equal(arg.includes(recorded.secretFromEnv), false, 'argv element must omit the secret');
     }
     assert.equal(recorded.argv.join(' ').includes(recorded.secretFromEnv), false);
   });
@@ -579,22 +583,22 @@ describe('a full `yolo-bridge attach` against a binary too old to advertise the 
     const recordPath = join(h.root, 'ancient-record.json');
     // The old binary exits 2 on ANY flag it does not recognise, so the mere
     // existence of this record proves it was launched with none.
-    assert.ok(existsSync(recordPath), `the old binary must have launched; cli output was:\n${result.stdout}`);
-    recorded = JSON.parse(readFileSync(recordPath, 'utf-8')) as Recorded;
-    assert.deepEqual(recorded.argv, [], 'an old binary must receive no MCP flags at all');
+    assert.ok(existsSync(recordPath), 'the old binary must have launched');
+    recorded = parseFixtureJson(readFileSync(recordPath, 'utf-8')) as Recorded;
+    assert.equal(recorded.argv.length, 0, 'an old binary must receive no MCP flags at all');
   });
 
   it('says out loud that MCP was not wired in, naming the reason', () => {
-    assert.match(stdout, /local MCP is not wired into the agent/);
-    assert.match(stdout, /--strict-mcp-config|--mcp-config/);
+    assert.equal(/local MCP is not wired into the agent/.test(stdout), true);
+    assert.equal(/--strict-mcp-config|--mcp-config/.test(stdout), true);
   });
 
   it('does not export the proxy secret into a process that cannot use it', () => {
-    assert.equal(recorded.secretFromEnv, '', 'no consumer for the secret means no reason to expose it');
+    assert.equal(recorded.secretFromEnv === '', true, 'no consumer for the secret means no reason to expose it');
   });
 
   it('writes NOTHING into the project tree on this path either', () => {
     assert.ok(Object.keys(before_).length >= 4);
-    assert.deepEqual(after_, before_);
+    assert.equal(isDeepStrictEqual(after_, before_), true, 'attach must leave the project tree unchanged');
   });
 });
