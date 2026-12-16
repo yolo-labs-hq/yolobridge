@@ -262,12 +262,7 @@ describe('serializeTerminalBuffer', () => {
 });
 
 describe('startLocalAgent / deliverPromptToLocalAgent / captureLocalAgentOutput (fake PTY)', () => {
-  it('writes the prompt text and the carriage return as two SEPARATE writes, matching a real Enter keypress', async () => {
-    // Regression guard for a real bug found in manual smoke testing
-    // (2026-08-20): a single combined `${prompt}\r` write silently fails
-    // to submit against codex's input widget (text lands, Enter never
-    // registers) even though it works fine against bash/claude. See
-    // deliverPromptToLocalAgent's doc comment.
+  it('writes plain single-line text and Enter separately when bracketed paste is disabled', async () => {
     const fake = fakePty();
     startLocalAgent({ agentBin: 'fake', cols: 40, rows: 10, stdout: { write: () => true }, stdin: undefined, spawnImpl: fake.spawnImpl });
 
@@ -276,15 +271,20 @@ describe('startLocalAgent / deliverPromptToLocalAgent / captureLocalAgentOutput 
     assert.deepEqual(fake.writes, ['do the thing', '\r']);
   });
 
-  it('wraps a MULTILINE prompt in bracketed-paste markers and waits the longer multiline delay before Enter (docs/YOLOBRIDGE_PLAN.md "[P1] Send multiline prompts as a bracketed paste")', async () => {
-    // Regression guard for a real bug found via real interop testing
-    // (2026-08-22, spawning actual claude/codex/bash under node-pty): at
-    // the single-line PASTE_TO_ENTER_DELAY_MS, a multiline prompt was left
-    // sitting UNSENT in claude's composer indefinitely — not a premature
-    // split, a silent never-submits. See deliverPromptToLocalAgent's doc
-    // comment for the full before/after evidence; this test only pins the
-    // resulting write shape and that it takes meaningfully longer than the
-    // single-line path above (which stays completely unchanged).
+  it('uses bracketed paste for a long single-line prompt when the agent enables it', async () => {
+    const fake = fakePty();
+    startLocalAgent({ agentBin: 'fake', cols: 40, rows: 10, stdout: { write: () => true }, stdin: undefined, spawnImpl: fake.spawnImpl });
+    fake.emitData('\x1b[?2004h');
+
+    const prompt = 'Reply with a confirmation. ' + 'Example context. '.repeat(1_400);
+    await deliverPromptToLocalAgent(prompt);
+
+    assert.deepEqual(fake.writes, [`\x1b[200~${prompt}\x1b[201~`, '\r']);
+  });
+
+  it('wraps multiline prompts and preserves the longer delay before Enter', async () => {
+    // Claude Code 2.1.240 left multiline prompts in the composer at the
+    // shorter single-line delay.
     const fake = fakePty();
     startLocalAgent({ agentBin: 'fake', cols: 40, rows: 10, stdout: { write: () => true }, stdin: undefined, spawnImpl: fake.spawnImpl });
 
