@@ -35,6 +35,10 @@ Requires Node.js 20+. Prefer npm directly? `npm install -g @yolo-labs/yolobridge
 | `status` | Show local login, attachment and approved paths. |
 | `version` | Print the installed version. |
 
+Run `attach` in separate terminals to keep multiple agents in the same workspace. Each gets its own tile. In a separate shell, `yolo-bridge status` lists tile IDs. Use a tile ID to select the source attachment, for example `yolo-bridge --tile <tileId> detach`. The same selector works with `status`, `allow`, `share` and `deliver`. Commands launched inside an attached agent default to its own tile.
+
+After a daemon exits unexpectedly, a restart can resume its tile if exactly one saved attachment matches the endpoint, machine, workspace and agent binary/identity, and the server still accepts it. Attachments saved by older CLI versions have no process identity, so the upgraded CLI leaves them in place and starts a new tile.
+
 ### `attach` options
 
 | Flag | Meaning |
@@ -42,7 +46,7 @@ Requires Node.js 20+. Prefer npm directly? `npm install -g @yolo-labs/yolobridge
 | `--agent <binary>` | Agent to spawn. Default: `$YOLOBRIDGE_AGENT_BIN`, else `claude`. |
 | `--agent-id <id>` | The agent's registry id, used for MCP wiring when it differs from the binary name (e.g. `--agent /opt/bin/claude --agent-id claude`). |
 | `--label <name>` | Host label shown in the workspace. Defaults to this machine's hostname. |
-| `--fresh` | Always create a new attachment and tile, instead of resuming a live one for this workspace. |
+| `--fresh` | Always create a new attachment and tile, skipping recovery of a previous daemon’s tile. |
 
 ## Configuration
 

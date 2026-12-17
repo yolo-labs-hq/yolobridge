@@ -41,8 +41,7 @@
  * current one, which avoids needing a cleanup call at every teardown site.
  */
 
-import * as path from 'node:path';
-import { defaultIO, configDir, type ConfigStoreIO } from './config-store.js';
+import { defaultIO, sessionFile, type ConfigStoreIO } from './config-store.js';
 
 /**
  * Connection lifecycle as the daemon observes it.
@@ -91,7 +90,7 @@ export interface StoredConnectionState {
 export const MAX_RECENT_EVENTS = 20;
 
 function connectionPath(env: Record<string, string | undefined>): string {
-  return path.join(configDir(env), 'connection.json');
+  return sessionFile('connection', env);
 }
 
 export function loadConnectionState(

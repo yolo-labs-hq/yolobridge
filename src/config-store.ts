@@ -6,7 +6,7 @@
  * kept for this build too): `~/.config/yolobridge/`.
  *
  *   ~/.config/yolobridge/auth.json        — device-flow token pair
- *   ~/.config/yolobridge/attachment.json  — current workspace attachment
+ *   ~/.config/yolobridge/attachment.<session>.json — one daemon’s workspace attachment
  *
  * Both files hold live credentials (`auth.json` the account refresh token),
  * so they are owner-only: on POSIX the directory is created 0700 and the
@@ -198,8 +198,15 @@ function authPath(env: Record<string, string | undefined>): string {
   return path.join(configDir(env), 'auth.json');
 }
 
-function attachmentPath(env: Record<string, string | undefined>): string {
-  return path.join(configDir(env), 'attachment.json');
+// A CLI daemon pins this local selector before attaching. Its PTY
+// inherits it, so local share/deliver and cleanup all use the same record.
+export const SESSION_ENV = 'YOLOBRIDGE_LOCAL_SESSION';
+export const SESSION_NAME = /^[a-f0-9]{32}-[a-f0-9]{32}-([1-9][0-9]{0,9})-[a-f0-9]{32}$/;
+
+export function sessionFile(kind: 'attachment' | 'connection', env: Record<string, string | undefined>): string {
+  const session = env[SESSION_ENV];
+  if (session && !SESSION_NAME.test(session)) throw new Error('Invalid local YoloBridge session selector');
+  return path.join(configDir(env), session ? `${kind}.${session}.json` : `${kind}.json`);
 }
 
 export function loadAuth(
@@ -270,7 +277,7 @@ export function loadAttachment(
   env: Record<string, string | undefined> = process.env,
   io: ConfigStoreIO = defaultIO,
 ): StoredAttachment | undefined {
-  const raw = io.readFile(attachmentPath(env));
+  const raw = io.readFile(sessionFile('attachment', env));
   if (!raw) return undefined;
   try {
     const parsed = JSON.parse(raw) as Partial<StoredAttachment>;
@@ -302,7 +309,7 @@ export function saveAttachment(
   env: Record<string, string | undefined> = process.env,
   io: ConfigStoreIO = defaultIO,
 ): void {
-  io.writeFile(attachmentPath(env), `${JSON.stringify(attachment, null, 2)}\n`);
+  io.writeFile(sessionFile('attachment', env), `${JSON.stringify(attachment, null, 2)}\n`);
 }
 
 /**
@@ -331,5 +338,5 @@ export function clearAttachment(
   env: Record<string, string | undefined> = process.env,
   io: ConfigStoreIO = defaultIO,
 ): void {
-  io.removeFile(attachmentPath(env));
+  io.removeFile(sessionFile('attachment', env));
 }

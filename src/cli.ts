@@ -33,6 +33,8 @@ import path from 'node:path';
 import { realpathSync, existsSync, readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 
+import { claimSession, localAttachments, sessionForEndpoint } from './local-sessions.js';
+import { defaultIO, SESSION_ENV, sessionFile } from './config-store.js';
 import { runLogin } from './login-cmd.js';
 import { runLogout, formatLogout } from './logout-cmd.js';
 import { runAttachFromDisk, pickWorkspaceFromDisk } from './attach-cmd.js';
@@ -127,13 +129,14 @@ function printHelp(): void {
       '    [--agent-id <id>]    Registry identity for local MCP access, if different from --agent',
       '                         (e.g. a raw executable path, or an agent whose binary name differs',
       '                         from its registry id like qwen-code/qwen). Defaults to --agent.',
-      '    [--fresh]            Always create a NEW attachment and tile. By default an attach that',
-      '                         finds a still-live attachment for this workspace on this machine',
-      '                         RESUMES it (same tile) instead of adding a duplicate; --fresh skips',
-      '                         that check entirely.',
+      '    [--fresh]            Always create a new tile. Otherwise a restart can resume the',
+      '                         sole matching attachment left by an exited daemon. Running',
+      '                         daemons keep their tiles, even if they use the same agent.',
       '    [-- <agent-args...>] Forward remaining arguments verbatim to the local agent.',
       '                         Examples: -- --model sonnet; -- resume --last (codex).',
       '  detach                 Detach the current workspace attachment.',
+      '  --tile <tileId> <cmd>  Select an attachment for detach, status, allow, share or deliver.',
+      '                         Run status to list local tile IDs.',
       '  allow <path>           Let the ATTACHED AGENT send files from this path. You type',
       '                         this; nothing in the cloud can. Also --list and --remove <path>.',
       '                         The daemon\'s own working directory is always allowed.',
@@ -166,9 +169,11 @@ async function cmdLogin(): Promise<number> {
 }
 
 async function cmdLogout(): Promise<number> {
+  const attachments = localAttachments(apiUrl());
   const result = await runLogout({ authBaseUrl: authUrl() });
   if (result.ok) {
-    process.stdout.write(`${formatLogout(result)}\n`);
+    process.stdout.write(`${formatLogout({ ...result, attachedWorkspaceId: undefined })}\n`);
+    for (const { tileId } of attachments) process.stdout.write(`To end tile ${tileId}, run yolo-bridge --tile ${tileId} detach.\n`);
     return 0;
   }
   process.stderr.write(
@@ -374,6 +379,13 @@ async function cmdAttach(args: string[]): Promise<number> {
     }
     workspaceId = pick.workspaceId;
   }
+
+  // Pin the daemon, its teardown callbacks, and its child CLI commands to
+  // ONE private attachment/connection pair for the lifetime of this process.
+  process.env[SESSION_ENV] = claimSession(apiUrl(), workspaceId, resolvedAgentId, resolvedAgentBin, fresh);
+  process.once('exit', () => {
+    if (!existsSync(sessionFile('attachment', process.env))) defaultIO.removeFile(sessionFile('connection', process.env));
+  });
 
   let stopRequested = false;
   let localAgentExited = false;
@@ -836,7 +848,38 @@ export function readOwnVersion(): string {
 }
 
 async function main(): Promise<number> {
-  const [, , cmd, ...rest] = process.argv;
+  const args = process.argv.slice(2);
+  let tileId: string | undefined;
+  const attachmentCommands = ['status', 'detach', 'allow', 'share', 'deliver'];
+  if (args[0] === '--tile') {
+    args.shift();
+    tileId = args.shift();
+    if (!tileId || !attachmentCommands.includes(args[0])) {
+      process.stderr.write('Usage: yolo-bridge --tile <tileId> <status|detach|allow|share|deliver> [args]\n');
+      return 64;
+    }
+  }
+  const [cmd, ...rest] = args;
+  const inherited = process.env[SESSION_ENV];
+  if (attachmentCommands.includes(cmd) && inherited && !tileId && !sessionForEndpoint(inherited, apiUrl())) {
+    process.stderr.write('This terminal belongs to a different YoloBridge endpoint. Check YOLOBRIDGE_API_URL.\n');
+    return 1;
+  }
+  if (attachmentCommands.includes(cmd) && (tileId || !inherited)) {
+    const all = localAttachments(apiUrl());
+    const matches = tileId ? all.filter(record => record.tileId === tileId) : all;
+    if (cmd === 'status' && !tileId && matches.length > 1) {
+      for (const { session } of matches) {
+        process.stdout.write(formatStatus(getStatus({ env: { ...process.env, [SESSION_ENV]: session } })) + '\n');
+      }
+      return 0;
+    }
+    if (matches.length > 1 || (tileId && !matches.length)) {
+      process.stderr.write(`Choose an attachment with yolo-bridge --tile <tileId> ${cmd}. Available tiles: ${all.map(r => r.tileId).join(', ') || 'none'}\n`);
+      return 1;
+    }
+    if (matches.length) process.env[SESSION_ENV] = matches[0].session;
+  }
   switch (cmd) {
     case 'login':
       return cmdLogin();
