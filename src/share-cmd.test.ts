@@ -5,7 +5,7 @@
  * file must fail from a `stat`, BEFORE any bytes move: the operator's
  * alternative is watching a 2 GB upload run to completion and then be rejected.
  */
-import { describe, it, mock } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, truncateSync, openSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';

@@ -251,21 +251,6 @@ export async function interceptLocalTools(
 
 
 /**
- * Does this request contain a `tools/list`, whose reply we must rewrite to
- * advertise the locally-served tools?
- */
-export function requestWantsToolsList(rawBody: string): boolean {
-  try {
-    const parsed = JSON.parse(rawBody);
-    const messages = Array.isArray(parsed) ? parsed : [parsed];
-    return messages.some((m: any) => m?.method === 'tools/list');
-  } catch {
-    return false;
-  }
-}
-
-
-/**
  * The upstream may answer a POST as plain JSON **or** as an SSE stream — it
  * chooses, and this proxy must advertise both. (The MCP SDK's
  * `WebStandardStreamableHTTPServerTransport.handlePostRequest` returns 406

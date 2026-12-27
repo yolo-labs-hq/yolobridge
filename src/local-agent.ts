@@ -697,18 +697,6 @@ export function getLocalAgentGeometry(): { cols: number; rows: number; usedRows:
   return { cols: current.cols, rows: current.rows, usedRows: computeUsedRows(current.term) };
 }
 
-/** The same recent-activity heuristic `captureLocalAgentOutput` reports, without
- *  paying for a buffer serialization. */
-export function isLocalAgentBusy(): boolean {
-  if (!current) return false;
-  return Date.now() - current.lastOutputAt < current.busyWindowMs;
-}
-
-/** Test seam: forget the ring and start a fresh epoch. */
-export function __resetRawRing(rows: number = DEFAULT_ROWS): void {
-  rawRing = newRawRing(rows);
-}
-
 /**
  * Test seam: the daemon's OWN headless terminal — the thing a remote viewer
  * must end up cell-for-cell identical to. Exposed only so a test can assert
