@@ -185,3 +185,22 @@ describe('attach — the workspace-scoped credential is MANDATORY (card 09)', ()
     await assert.rejects(() => attach({ ...CFG_BASE, fetchImpl }, 'w1'), YoloBridgeApiError);
   });
 });
+
+describe('attach — advisory server warnings', () => {
+  const pair = { tileId: 't1', attachmentId: 'a1', scopedToken: 'scoped.jwt', scopedTokenExpiresAt: 1_800_003_600_000 };
+
+  it('returns the server warnings so the daemon can print them', async () => {
+    const fetchImpl = (async () => jsonResponse(201, { ...pair, warnings: ['upgrade please'] })) as any;
+    const result = await attach({ ...CFG_BASE, fetchImpl }, 'w1');
+    assert.deepEqual(result.warnings, ['upgrade please']);
+  });
+
+  it('omits warnings when the server sends none, and drops a malformed field instead of failing', async () => {
+    const none = await attach({ ...CFG_BASE, fetchImpl: (async () => jsonResponse(201, pair)) as any }, 'w1');
+    assert.equal(none.warnings, undefined);
+    const bad = await attach({ ...CFG_BASE, fetchImpl: (async () => jsonResponse(201, { ...pair, warnings: 'nope' })) as any }, 'w1');
+    assert.equal(bad.warnings, undefined);
+    const mixed = await attach({ ...CFG_BASE, fetchImpl: (async () => jsonResponse(201, { ...pair, warnings: [1, '', 'kept'] })) as any }, 'w1');
+    assert.deepEqual(mixed.warnings, ['kept']);
+  });
+});

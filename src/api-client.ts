@@ -114,6 +114,8 @@ export async function attach(
   attachmentId: string;
   scopedToken: string;
   scopedTokenExpiresAt: number;
+  /** Advisory server messages for the operator. Never a failure; absent when none. */
+  warnings?: string[];
 }> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
   const res = await fetchImpl(`${base(cfg)}/v1/workspaces/${workspaceId}/yolobridge/attach`, {
@@ -147,7 +149,15 @@ export async function attach(
     attachmentId: body.attachmentId,
     scopedToken: body.scopedToken as string,
     scopedTokenExpiresAt: body.scopedTokenExpiresAt as number,
+    ...attachWarnings(body.warnings),
   };
+}
+
+/** Keeps only non-empty strings; a malformed field is dropped, never fatal. */
+function attachWarnings(raw: unknown): { warnings?: string[] } {
+  if (!Array.isArray(raw)) return {};
+  const warnings = raw.filter((w): w is string => typeof w === 'string' && w.trim() !== '');
+  return warnings.length > 0 ? { warnings } : {};
 }
 
 /**

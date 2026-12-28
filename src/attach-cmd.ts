@@ -750,6 +750,8 @@ export async function runAttachDaemon(deps: AttachDaemonDeps): Promise<AttachDae
       // the optional shape used to need. A server that issues no credential
       // lands in the catch below, as an attach failure with its own message.
       rememberScopedCredential(result.scopedToken, result.scopedTokenExpiresAt);
+      // Pre-spawn, so `log` is safe here (nothing owns the terminal yet).
+      for (const warning of result.warnings ?? []) log(`Warning: ${warning}`);
     } catch (err) {
       return { ok: false, reason: 'attach-failed', message: err instanceof Error ? err.message : String(err) };
     }
